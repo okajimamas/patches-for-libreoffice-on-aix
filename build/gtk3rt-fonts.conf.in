@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>@LO_ROOT@/gtk3rt/share/fonts</dir>
+  <dir>@LO_ROOT@/obj/instdir/share/fonts/truetype</dir>
+  <dir prefix="xdg">fonts</dir>
+  <cachedir prefix="xdg">fontconfig</cachedir>
+  <!-- GTK asks for "Sans". Without this rule, fontconfig takes any font, for example a serif one. -->
+  <match target="pattern"><test qual="any" name="family"><string>Sans</string></test><edit name="family" mode="assign" binding="same"><string>sans-serif</string></edit></match>
+  <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family><family>Noto Sans CJK JP</family></prefer></alias>
+  <alias><family>serif</family><prefer><family>DejaVu Serif</family><family>Noto Sans CJK JP</family></prefer></alias>
+  <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family><family>Noto Sans CJK JP</family></prefer></alias>
+</fontconfig>

@@ -1,0 +1,2298 @@
+diff --git a/bridges/Library_cpp_uno.mk b/bridges/Library_cpp_uno.mk
+index 94f17f014..67fa8c09e 100644
+--- a/bridges/Library_cpp_uno.mk
++++ b/bridges/Library_cpp_uno.mk
+@@ -151,6 +151,10 @@ ifneq ($(filter DRAGONFLY FREEBSD LINUX NETBSD OPENBSD,$(OS)),)
+ bridges_SELECTED_BRIDGE := gcc3_linux_powerpc64
+ bridge_noopt_objects := cpp2uno uno2cpp
+ bridge_exception_objects := except
++else ifeq ($(OS),AIX)
++bridges_SELECTED_BRIDGE := gcc3_aix_powerpc64
++bridge_asm_objects := snippet
++bridge_exception_objects := cpp2uno except rtti uno2cpp
+ endif
+ 
+ else ifeq ($(CPUNAME),S390X)
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/cpp2uno.cxx b/bridges/source/cpp_uno/gcc3_aix_powerpc64/cpp2uno.cxx
+new file mode 100644
+index 000000000..8780a66d2
+--- /dev/null
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/cpp2uno.cxx
+@@ -0,0 +1,572 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ *
++ * This file incorporates work covered by the following license notice:
++ *
++ *   Licensed to the Apache Software Foundation (ASF) under one or more
++ *   contributor license agreements. See the NOTICE file distributed
++ *   with this work for additional information regarding copyright
++ *   ownership. The ASF licenses this file to you under the Apache
++ *   License, Version 2.0 (the "License"); you may not use this file
++ *   except in compliance with the License. You may obtain a copy of
++ *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
++ */
++
++
++#include <com/sun/star/uno/genfunc.hxx>
++#include <sal/log.hxx>
++#include <uno/data.h>
++#include <typelib/typedescription.hxx>
++#include "bridge.hxx"
++#include "cppinterfaceproxy.hxx"
++#include "types.hxx"
++#include "vtablefactory.hxx"
++
++#include "share.hxx"
++#include <stdio.h>
++#include <string.h>
++#include <typeinfo>
++
++using namespace ::com::sun::star::uno;
++
++namespace
++{
++
++
++static typelib_TypeClass cpp2uno_call(
++    bridges::cpp_uno::shared::CppInterfaceProxy * pThis,
++    const typelib_TypeDescription * pMemberTypeDescr,
++    typelib_TypeDescriptionReference * pReturnTypeRef, // 0 indicates void return
++    sal_Int32 nParams, typelib_MethodParameter * pParams,
++    void ** slots, double * fpreg,
++    sal_Int64 * pRegisterReturn /* space for register return */ )
++{
++
++    // slots: [ret *], this, params; one doubleword each, whether passed in a register or not
++    // fpreg: the first 13 floating point params; these also use up their slot
++    int nf = 0;
++
++    // return
++    typelib_TypeDescription * pReturnTypeDescr = 0;
++    if (pReturnTypeRef)
++        TYPELIB_DANGER_GET( &pReturnTypeDescr, pReturnTypeRef );
++
++    void * pUnoReturn = 0;
++    void * pCppReturn = 0; // complex return ptr: if != 0 && != pUnoReturn, reconversion need
++
++    if (pReturnTypeDescr)
++    {
++        if (!aix_ppc64::return_in_hidden_param(pReturnTypeRef))
++        {
++            pUnoReturn = pRegisterReturn; // direct way for simple types
++        }
++        else // complex return via ptr (pCppReturn)
++        {
++            pCppReturn = *slots++;
++
++            pUnoReturn = (bridges::cpp_uno::shared::relatesToInterfaceType( pReturnTypeDescr )
++                          ? alloca( pReturnTypeDescr->nSize )
++                          : pCppReturn); // direct way
++        }
++    }
++    // pop this
++    slots++;
++
++    // stack space
++    static_assert(sizeof(void *) == sizeof(sal_Int64), "### unexpected size!");
++    // parameters
++    void ** pUnoArgs = (void **)alloca( 4 * sizeof(void *) * nParams );
++    void ** pCppArgs = pUnoArgs + nParams;
++    // indices of values this have to be converted (interface conversion cpp<=>uno)
++    sal_Int32 * pTempIndices = (sal_Int32 *)(pUnoArgs + (2 * nParams));
++    // type descriptions for reconversions
++    typelib_TypeDescription ** ppTempParamTypeDescr = (typelib_TypeDescription **)(pUnoArgs + (3 * nParams));
++
++    sal_Int32 nTempIndices = 0;
++    for ( sal_Int32 nPos = 0; nPos < nParams; ++nPos )
++    {
++        const typelib_MethodParameter & rParam = pParams[nPos];
++        typelib_TypeDescription * pParamTypeDescr = 0;
++        TYPELIB_DANGER_GET( &pParamTypeDescr, rParam.pTypeRef );
++
++
++        if (!rParam.bOut && bridges::cpp_uno::shared::isSimpleType( pParamTypeDescr ))
++        {
++
++            // integers are right-aligned in their doubleword, a float in memory is left-aligned
++            char * slot = reinterpret_cast<char *>(slots++);
++            switch (pParamTypeDescr->eTypeClass)
++            {
++            case typelib_TypeClass_FLOAT:
++                if (nf < aix_ppc64::MAX_FPR_REGS)
++                {
++                    float f = static_cast<float>(fpreg[nf++]); // registers always hold a double
++                    memcpy(slot, &f, sizeof f);
++                }
++                break;
++            case typelib_TypeClass_DOUBLE:
++                if (nf < aix_ppc64::MAX_FPR_REGS)
++                    memcpy(slot, &fpreg[nf++], sizeof (double));
++                break;
++            case typelib_TypeClass_BYTE:
++            case typelib_TypeClass_BOOLEAN:
++                slot += 7;
++                break;
++            case typelib_TypeClass_CHAR:
++            case typelib_TypeClass_SHORT:
++            case typelib_TypeClass_UNSIGNED_SHORT:
++                slot += 6;
++                break;
++            case typelib_TypeClass_ENUM:
++            case typelib_TypeClass_LONG:
++            case typelib_TypeClass_UNSIGNED_LONG:
++                slot += 4;
++                break;
++            default:
++                break;
++            }
++            pCppArgs[nPos] = pUnoArgs[nPos] = slot;
++
++                // no longer needed
++                TYPELIB_DANGER_RELEASE( pParamTypeDescr );
++        }
++        else // ptr to complex value | ref
++        {
++            void * pCppStack = pCppArgs[nPos] = *slots++;
++
++            if (! rParam.bIn) // is pure out
++            {
++                // uno out is unconstructed mem!
++                pUnoArgs[nPos] = alloca( pParamTypeDescr->nSize );
++                pTempIndices[nTempIndices] = nPos;
++                // will be released at reconversion
++                ppTempParamTypeDescr[nTempIndices++] = pParamTypeDescr;
++            }
++            // is in/inout
++            else if (bridges::cpp_uno::shared::relatesToInterfaceType( pParamTypeDescr ))
++            {
++                uno_copyAndConvertData( pUnoArgs[nPos] = alloca( pParamTypeDescr->nSize ),
++                                        pCppStack, pParamTypeDescr,
++                                        pThis->getBridge()->getCpp2Uno() );
++                pTempIndices[nTempIndices] = nPos; // has to be reconverted
++                // will be released at reconversion
++                ppTempParamTypeDescr[nTempIndices++] = pParamTypeDescr;
++            }
++            else // direct way
++            {
++                pUnoArgs[nPos] = pCppStack;
++                // no longer needed
++                TYPELIB_DANGER_RELEASE( pParamTypeDescr );
++            }
++        }
++    }
++
++
++    // ExceptionHolder
++    uno_Any aUnoExc; // Any will be constructed by callee
++    uno_Any * pUnoExc = &aUnoExc;
++
++    // invoke uno dispatch call
++    (*pThis->getUnoI()->pDispatcher)( pThis->getUnoI(), pMemberTypeDescr, pUnoReturn, pUnoArgs, &pUnoExc );
++
++    // in case an exception occurred...
++    if (pUnoExc)
++    {
++        // destruct temporary in/inout params
++        for ( ; nTempIndices--; )
++        {
++            sal_Int32 nIndex = pTempIndices[nTempIndices];
++
++            if (pParams[nIndex].bIn) // is in/inout => was constructed
++                uno_destructData( pUnoArgs[nIndex], ppTempParamTypeDescr[nTempIndices], 0 );
++            TYPELIB_DANGER_RELEASE( ppTempParamTypeDescr[nTempIndices] );
++        }
++        if (pReturnTypeDescr)
++            TYPELIB_DANGER_RELEASE( pReturnTypeDescr );
++
++        CPPU_CURRENT_NAMESPACE::raiseException( &aUnoExc, pThis->getBridge()->getUno2Cpp() );
++                // has to destruct the any
++        // is here for dummy
++        return typelib_TypeClass_VOID;
++    }
++    else // else no exception occurred...
++    {
++        // temporary params
++        for ( ; nTempIndices--; )
++        {
++            sal_Int32 nIndex = pTempIndices[nTempIndices];
++            typelib_TypeDescription * pParamTypeDescr = ppTempParamTypeDescr[nTempIndices];
++
++            if (pParams[nIndex].bOut) // inout/out
++            {
++                // convert and assign
++                uno_destructData( pCppArgs[nIndex], pParamTypeDescr, cpp_release );
++                uno_copyAndConvertData( pCppArgs[nIndex], pUnoArgs[nIndex], pParamTypeDescr,
++                                        pThis->getBridge()->getUno2Cpp() );
++            }
++            // destroy temp uno param
++            uno_destructData( pUnoArgs[nIndex], pParamTypeDescr, 0 );
++
++            TYPELIB_DANGER_RELEASE( pParamTypeDescr );
++        }
++        // return
++        if (pCppReturn) // has complex return
++        {
++            if (pUnoReturn != pCppReturn) // needs reconversion
++            {
++                uno_copyAndConvertData( pCppReturn, pUnoReturn, pReturnTypeDescr,
++                                        pThis->getBridge()->getUno2Cpp() );
++                // destroy temp uno return
++                uno_destructData( pUnoReturn, pReturnTypeDescr, 0 );
++            }
++            // complex return ptr is set to return reg
++            *(void **)pRegisterReturn = pCppReturn;
++        }
++        if (pReturnTypeDescr)
++        {
++            typelib_TypeClass eRet = (typelib_TypeClass)pReturnTypeDescr->eTypeClass;
++            TYPELIB_DANGER_RELEASE( pReturnTypeDescr );
++            return eRet;
++        }
++        else
++            return typelib_TypeClass_VOID;
++    }
++}
++
++static typelib_TypeClass cpp_mediate(
++    sal_uInt64 nOffsetAndIndex,
++    void ** slots, double * fpreg,
++    sal_Int64 * pRegisterReturn /* space for register return */ )
++{
++    static_assert(sizeof(sal_Int64)==sizeof(void *), "### unexpected!");
++
++    sal_Int32 nVtableOffset = (nOffsetAndIndex >> 32);
++    sal_Int32 nFunctionIndex = (nOffsetAndIndex & 0xFFFFFFFF);
++
++    void * pThis;
++    if (nFunctionIndex & 0x80000000 )
++    {
++    nFunctionIndex &= 0x7fffffff;
++    pThis = slots[1];
++    }
++    else
++    {
++    pThis = slots[0];
++    }
++
++
++    pThis = static_cast< char * >(pThis) - nVtableOffset;
++
++
++    bridges::cpp_uno::shared::CppInterfaceProxy * pCppI
++        = bridges::cpp_uno::shared::CppInterfaceProxy::castInterfaceToProxy(
++            pThis);
++
++    typelib_InterfaceTypeDescription * pTypeDescr = pCppI->getTypeDescr();
++
++
++    if (nFunctionIndex >= pTypeDescr->nMapFunctionIndexToMemberIndex)
++    {
++        SAL_WARN(
++            "bridges",
++            "illegal " << OUString::unacquired(&pTypeDescr->aBase.pTypeName)
++                << " vtable index " << nFunctionIndex << "/"
++                << pTypeDescr->nMapFunctionIndexToMemberIndex);
++        throw RuntimeException(
++            ("illegal " + OUString::unacquired(&pTypeDescr->aBase.pTypeName)
++             + " vtable index " + OUString::number(nFunctionIndex) + "/"
++             + OUString::number(pTypeDescr->nMapFunctionIndexToMemberIndex)),
++            (XInterface *)pThis);
++    }
++
++    // determine called method
++    sal_Int32 nMemberPos = pTypeDescr->pMapFunctionIndexToMemberIndex[nFunctionIndex];
++    assert(nMemberPos < pTypeDescr->nAllMembers);
++
++
++    TypeDescription aMemberDescr( pTypeDescr->ppAllMembers[nMemberPos] );
++
++    typelib_TypeClass eRet;
++    switch (aMemberDescr.get()->eTypeClass)
++    {
++    case typelib_TypeClass_INTERFACE_ATTRIBUTE:
++    {
++        if (pTypeDescr->pMapMemberIndexToFunctionIndex[nMemberPos] == nFunctionIndex)
++        {
++            // is GET method
++            eRet = cpp2uno_call(
++                pCppI, aMemberDescr.get(),
++                ((typelib_InterfaceAttributeTypeDescription *)aMemberDescr.get())->pAttributeTypeRef,
++                0, 0, // no params
++                slots, fpreg, pRegisterReturn );
++        }
++        else
++        {
++            // is SET method
++            typelib_MethodParameter aParam;
++            aParam.pTypeRef =
++                ((typelib_InterfaceAttributeTypeDescription *)aMemberDescr.get())->pAttributeTypeRef;
++            aParam.bIn      = sal_True;
++            aParam.bOut     = sal_False;
++
++            eRet = cpp2uno_call(
++                pCppI, aMemberDescr.get(),
++                0, // indicates void return
++                1, &aParam,
++                slots, fpreg, pRegisterReturn );
++        }
++        break;
++    }
++    case typelib_TypeClass_INTERFACE_METHOD:
++    {
++        // is METHOD
++        switch (nFunctionIndex)
++        {
++        case 1: // acquire()
++            pCppI->acquireProxy(); // non virtual call!
++            eRet = typelib_TypeClass_VOID;
++            break;
++        case 2: // release()
++            pCppI->releaseProxy(); // non virtual call!
++            eRet = typelib_TypeClass_VOID;
++            break;
++        case 0: // queryInterface() opt
++        {
++            typelib_TypeDescription * pTD = 0;
++            TYPELIB_DANGER_GET( &pTD, reinterpret_cast< Type * >( slots[2] )->getTypeLibType() );
++            if (pTD)
++            {
++                XInterface * pInterface = 0;
++                (*pCppI->getBridge()->getCppEnv()->getRegisteredInterface)(
++                    pCppI->getBridge()->getCppEnv(),
++                    (void **)&pInterface, pCppI->getOid().pData,
++                    (typelib_InterfaceTypeDescription *)pTD );
++
++                if (pInterface)
++                {
++                    ::uno_any_construct(
++                        reinterpret_cast< uno_Any * >( slots[0] ),
++                        &pInterface, pTD, cpp_acquire );
++                    pInterface->release();
++                    TYPELIB_DANGER_RELEASE( pTD );
++                    *(void **)pRegisterReturn = slots[0];
++                    eRet = typelib_TypeClass_ANY;
++                    break;
++                }
++                TYPELIB_DANGER_RELEASE( pTD );
++            }
++        } // else perform queryInterface()
++        default:
++            eRet = cpp2uno_call(
++                pCppI, aMemberDescr.get(),
++                ((typelib_InterfaceMethodTypeDescription *)aMemberDescr.get())->pReturnTypeRef,
++                ((typelib_InterfaceMethodTypeDescription *)aMemberDescr.get())->nParams,
++                ((typelib_InterfaceMethodTypeDescription *)aMemberDescr.get())->pParams,
++                slots, fpreg, pRegisterReturn );
++        }
++        break;
++    }
++    default:
++    {
++
++        throw RuntimeException( "no member description found!", (XInterface *)pThis );
++    }
++    }
++
++    return eRet;
++}
++
++// Reached from snippet.s with the arguments of the original call. The declared parameters cover
++// exactly the registers r3 to r10 and f1 to f13; nothing else is read through them.
++#define SNIPPET_PARAMETERS \
++    sal_uInt64 r3, sal_uInt64 r4, sal_uInt64 r5, sal_uInt64 r6, sal_uInt64 r7, sal_uInt64 r8, \
++    sal_uInt64 r9, sal_uInt64 r10, double f1, double f2, double f3, double f4, double f5, \
++    double f6, double f7, double f8, double f9, double f10, double f11, double f12, double f13
++
++#define SNIPPET_BODY \
++    /* the frame of the caller of the vtable slot */ \
++    sal_uInt64 * const caller = static_cast<sal_uInt64 *>(__builtin_frame_address(1)); \
++    sal_uInt64 const offsetAndIndex = caller[3]; \
++    /* the first eight slots are reserved for us to store the registers */ \
++    sal_uInt64 * const slots = caller + aix_ppc64::PARAMETER_AREA / sizeof (sal_uInt64); \
++    slots[0] = r3; slots[1] = r4; slots[2] = r5; slots[3] = r6; \
++    slots[4] = r7; slots[5] = r8; slots[6] = r9; slots[7] = r10; \
++    double fpreg[aix_ppc64::MAX_FPR_REGS] \
++        = { f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13 }; \
++    sal_Int64 ret = 0; \
++    typelib_TypeClass const type = cpp_mediate( \
++        offsetAndIndex, reinterpret_cast<void **>(slots), fpreg, &ret);
++
++template<typename T> T readReturn(sal_Int64 const & ret)
++{
++    // cpp2uno_call puts simple values at the start of the buffer
++    T value;
++    memcpy(&value, &ret, sizeof value);
++    return value;
++}
++
++}
++
++extern "C" {
++
++SAL_DLLPRIVATE sal_uInt64 lo_aixExecuteInteger(SNIPPET_PARAMETERS)
++{
++    SNIPPET_BODY
++    switch (type)
++    {
++    case typelib_TypeClass_BOOLEAN:
++        return readReturn<sal_uInt8>(ret);
++    case typelib_TypeClass_BYTE:
++        return static_cast<sal_Int64>(readReturn<sal_Int8>(ret));
++    case typelib_TypeClass_CHAR:
++    case typelib_TypeClass_UNSIGNED_SHORT:
++        return readReturn<sal_uInt16>(ret);
++    case typelib_TypeClass_SHORT:
++        return static_cast<sal_Int64>(readReturn<sal_Int16>(ret));
++    case typelib_TypeClass_UNSIGNED_LONG:
++        return readReturn<sal_uInt32>(ret);
++    case typelib_TypeClass_ENUM:
++    case typelib_TypeClass_LONG:
++        return static_cast<sal_Int64>(readReturn<sal_Int32>(ret));
++    default:
++        return ret;
++    }
++}
++
++SAL_DLLPRIVATE double lo_aixExecuteFloating(SNIPPET_PARAMETERS)
++{
++    SNIPPET_BODY
++    return type == typelib_TypeClass_FLOAT ? readReturn<float>(ret) : readReturn<double>(ret);
++}
++
++// snippet.s
++SAL_DLLPRIVATE void lo_aixSnippetInteger();
++SAL_DLLPRIVATE void lo_aixSnippetFloating();
++
++}
++
++namespace
++{
++
++// A function pointer is the address of such a descriptor, so a snippet is plain data.
++struct Descriptor
++{
++    void * entry;
++    void * toc;
++    sal_uInt64 environment;
++};
++
++const int codeSnippetSize = sizeof (Descriptor);
++
++unsigned char * codeSnippet(
++    unsigned char * code, sal_Int32 nFunctionIndex, sal_Int32 nVtableOffset,
++    typelib_TypeDescriptionReference * pReturnTypeRef /* 0 indicates void */)
++{
++    sal_uInt64 nOffsetAndIndex
++        = (static_cast<sal_uInt64>(nVtableOffset) << 32) | static_cast<sal_uInt64>(nFunctionIndex);
++    bool bFloating = false;
++    if (pReturnTypeRef != nullptr)
++    {
++        if (aix_ppc64::return_in_hidden_param(pReturnTypeRef))
++            nOffsetAndIndex |= 0x80000000;
++        bFloating = pReturnTypeRef->eTypeClass == typelib_TypeClass_FLOAT
++                    || pReturnTypeRef->eTypeClass == typelib_TypeClass_DOUBLE;
++    }
++    Descriptor d;
++    memcpy(&d, reinterpret_cast<void *>(bFloating ? lo_aixSnippetFloating : lo_aixSnippetInteger),
++           sizeof d);
++    d.environment = nOffsetAndIndex;
++    memcpy(code, &d, sizeof d);
++    return code + codeSnippetSize;
++}
++
++}
++
++void bridges::cpp_uno::shared::VtableFactory::flushCode(unsigned char const *, unsigned char const *)
++{
++    // only descriptors, no code
++}
++
++struct bridges::cpp_uno::shared::VtableFactory::Slot { void const * fn; };
++
++bridges::cpp_uno::shared::VtableFactory::Slot *
++bridges::cpp_uno::shared::VtableFactory::mapBlockToVtable(void * block)
++{
++    return static_cast< Slot * >(block) + 2;
++}
++
++std::size_t bridges::cpp_uno::shared::VtableFactory::getBlockSize(
++    sal_Int32 slotCount)
++{
++    return (slotCount + 2) * sizeof (Slot) + slotCount * codeSnippetSize;
++}
++
++namespace {
++// Some dummy type whose RTTI is used in the synthesized proxy vtables to make uses of dynamic_cast
++// on such proxy objects not crash:
++struct ProxyRtti {};
++}
++
++bridges::cpp_uno::shared::VtableFactory::Slot *
++bridges::cpp_uno::shared::VtableFactory::initializeBlock(
++    void * block, sal_Int32 slotCount, sal_Int32,
++    typelib_InterfaceTypeDescription *)
++{
++    Slot * slots = mapBlockToVtable(block);
++    slots[-2].fn = 0;
++    slots[-1].fn = &typeid(ProxyRtti);
++    return slots + slotCount;
++}
++
++unsigned char * bridges::cpp_uno::shared::VtableFactory::addLocalFunctions(
++    Slot ** slots, unsigned char * code, sal_PtrDiff writetoexecdiff,
++    typelib_InterfaceTypeDescription const * type, sal_Int32 functionOffset,
++    sal_Int32 functionCount, sal_Int32 vtableOffset)
++{
++     (*slots) -= functionCount;
++     Slot * s = *slots;
++
++    for (sal_Int32 i = 0; i < type->nMembers; ++i) {
++        typelib_TypeDescription * member = 0;
++        TYPELIB_DANGER_GET(&member, type->ppMembers[i]);
++        assert(member != 0);
++        switch (member->eTypeClass) {
++        case typelib_TypeClass_INTERFACE_ATTRIBUTE:
++            // Getter:
++            (s++)->fn = code + writetoexecdiff;
++            code = codeSnippet(
++                code, functionOffset++, vtableOffset,
++                reinterpret_cast<typelib_InterfaceAttributeTypeDescription *>(member)->pAttributeTypeRef);
++
++            // Setter:
++            if (!reinterpret_cast<
++                typelib_InterfaceAttributeTypeDescription * >(
++                    member)->bReadOnly)
++            {
++                (s++)->fn = code + writetoexecdiff;
++                code = codeSnippet(code, functionOffset++, vtableOffset, nullptr);
++            }
++            break;
++
++        case typelib_TypeClass_INTERFACE_METHOD:
++            (s++)->fn = code + writetoexecdiff;
++            code = codeSnippet(
++                code, functionOffset++, vtableOffset,
++                reinterpret_cast<typelib_InterfaceMethodTypeDescription *>(member)->pReturnTypeRef);
++            break;
++
++        default:
++            assert(false);
++            break;
++        }
++        TYPELIB_DANGER_RELEASE(member);
++    }
++    return code;
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/except.cxx b/bridges/source/cpp_uno/gcc3_aix_powerpc64/except.cxx
+new file mode 100644
+index 000000000..c4a9f2b7c
+--- /dev/null
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/except.cxx
+@@ -0,0 +1,179 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ *
++ * This file incorporates work covered by the following license notice:
++ *
++ *   Licensed to the Apache Software Foundation (ASF) under one or more
++ *   contributor license agreements. See the NOTICE file distributed
++ *   with this work for additional information regarding copyright
++ *   ownership. The ASF licenses this file to you under the Apache
++ *   License, Version 2.0 (the "License"); you may not use this file
++ *   except in compliance with the License. You may obtain a copy of
++ *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
++ */
++
++#include <rtl/ustrbuf.hxx>
++#include <sal/log.hxx>
++
++#include <com/sun/star/uno/genfunc.hxx>
++#include <com/sun/star/uno/RuntimeException.hpp>
++#include <typelib/typedescription.hxx>
++#include <uno/any2.h>
++
++#include "rtti.hxx"
++#include "share.hxx"
++
++#ifndef _GLIBCXX_CDTOR_CALLABI // new in GCC 4.7 cxxabi.h
++#define _GLIBCXX_CDTOR_CALLABI
++#endif
++
++using namespace ::std;
++using namespace ::com::sun::star::uno;
++using namespace ::__cxxabiv1;
++
++
++namespace CPPU_CURRENT_NAMESPACE
++{
++
++static OUString toUNOname( char const * p )
++{
++#if OSL_DEBUG_LEVEL > 1
++    char const * start = p;
++#endif
++
++    // example: N3com3sun4star4lang24IllegalArgumentExceptionE
++
++    OUStringBuffer buf( 64 );
++    assert( *p == 'N' );
++    ++p; // skip N
++
++    while (*p != 'E')
++    {
++        // read chars count
++        int n = *p++ - '0';
++        while ('0' <= *p && '9' >= *p)
++        {
++            n *= 10;
++            n += (*p++ - '0');
++        }
++        buf.appendAscii( p, n );
++        p += n;
++        if (*p != 'E')
++            buf.append( '.' );
++    }
++
++#if OSL_DEBUG_LEVEL > 1
++    OUString ret( buf.makeStringAndClear() );
++    OString c_ret( OUStringToOString( ret, RTL_TEXTENCODING_ASCII_US ) );
++    fprintf( stderr, "> toUNOname(): %s => %s\n", start, c_ret.getStr() );
++    return ret;
++#else
++    return buf.makeStringAndClear();
++#endif
++}
++
++extern "C" {
++static void _GLIBCXX_CDTOR_CALLABI deleteException( void * pExc )
++{
++    __cxxabiv1::__cxa_exception const * header = static_cast<__cxxabiv1::__cxa_exception const *>(pExc) - 1;
++    assert(header->exceptionDestructor == &deleteException);
++    typelib_TypeDescription * pTD = nullptr;
++    OUString unoName( toUNOname( header->exceptionType->name() ) );
++    ::typelib_typedescription_getByName( &pTD, unoName.pData );
++    assert(pTD && "### unknown exception type! leaving out destruction => leaking!!!");
++    if (pTD)
++    {
++        ::uno_destructData( pExc, pTD, cpp_release );
++        ::typelib_typedescription_release( pTD );
++    }
++}
++}
++
++void raiseException( uno_Any * pUnoExc, uno_Mapping * pUno2Cpp )
++{
++#if OSL_DEBUG_LEVEL > 1
++    OString cstr(
++        OUStringToOString(
++            OUString::unacquired( &pUnoExc->pType->pTypeName ),
++            RTL_TEXTENCODING_ASCII_US ) );
++    fprintf( stderr, "> uno exception occurred: %s\n", cstr.getStr() );
++#endif
++    void * pCppExc;
++    type_info * rtti;
++
++    {
++    // construct cpp exception object
++    typelib_TypeDescription * pTypeDescr = nullptr;
++    TYPELIB_DANGER_GET( &pTypeDescr, pUnoExc->pType );
++    assert(pTypeDescr);
++    if (! pTypeDescr)
++    {
++        throw RuntimeException(
++            "cannot get typedescription for type " +
++            OUString::unacquired( &pUnoExc->pType->pTypeName ) );
++    }
++
++    pCppExc = __cxxabiv1::__cxa_allocate_exception( pTypeDescr->nSize );
++    ::uno_copyAndConvertData( pCppExc, pUnoExc->pData, pTypeDescr, pUno2Cpp );
++
++    // destruct uno exception
++    ::uno_any_destruct( pUnoExc, nullptr );
++    // avoiding locked counts
++    rtti = aix_ppc64::getRtti(*pTypeDescr);
++    TYPELIB_DANGER_RELEASE( pTypeDescr );
++    assert(rtti && "### no rtti for throwing exception!");
++    if (! rtti)
++    {
++        throw RuntimeException(
++            "no rtti for type " +
++            OUString::unacquired( &pUnoExc->pType->pTypeName ) );
++    }
++    }
++
++    __cxxabiv1::__cxa_throw( pCppExc, rtti, deleteException );
++}
++
++void fillUnoException(uno_Any * pUnoExc, uno_Mapping * pCpp2Uno)
++{
++    __cxxabiv1::__cxa_exception * header = __cxxabiv1::__cxa_get_globals()->caughtExceptions;
++    if (! header)
++    {
++        RuntimeException aRE( u"no exception header!"_ustr );
++        Type const & rType = cppu::UnoType<decltype(aRE)>::get();
++        uno_type_any_constructAndConvert( pUnoExc, &aRE, rType.getTypeLibType(), pCpp2Uno );
++        SAL_WARN("bridges", aRE.Message);
++        return;
++    }
++
++    std::type_info *exceptionType = __cxxabiv1::__cxa_current_exception_type();
++
++    typelib_TypeDescription * pExcTypeDescr = nullptr;
++    OUString unoName( toUNOname( exceptionType->name() ) );
++#if OSL_DEBUG_LEVEL > 1
++    OString cstr_unoName( OUStringToOString( unoName, RTL_TEXTENCODING_ASCII_US ) );
++    fprintf( stderr, "> c++ exception occurred: %s\n", cstr_unoName.getStr() );
++#endif
++    typelib_typedescription_getByName( &pExcTypeDescr, unoName.pData );
++    if (pExcTypeDescr == nullptr)
++    {
++        RuntimeException aRE( "exception type not found: " + unoName );
++        Type const & rType = cppu::UnoType<decltype(aRE)>::get();
++        uno_type_any_constructAndConvert( pUnoExc, &aRE, rType.getTypeLibType(), pCpp2Uno );
++        SAL_WARN("bridges", aRE.Message);
++    }
++    else
++    {
++        // construct uno exception any
++        uno_any_constructAndConvert( pUnoExc, header->adjustedPtr, pExcTypeDescr, pCpp2Uno );
++        typelib_typedescription_release( pExcTypeDescr );
++    }
++}
++
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/rtti.cxx b/bridges/source/cpp_uno/gcc3_aix_powerpc64/rtti.cxx
+new file mode 100644
+index 000000000..0678f29b3
+--- /dev/null
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/rtti.cxx
+@@ -0,0 +1,273 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ *
++ * This file incorporates work covered by the following license notice:
++ *
++ *   Licensed to the Apache Software Foundation (ASF) under one or more
++ *   contributor license agreements. See the NOTICE file distributed
++ *   with this work for additional information regarding copyright
++ *   ownership. The ASF licenses this file to you under the Apache
++ *   License, Version 2.0 (the "License"); you may not use this file
++ *   except in compliance with the License. You may obtain a copy of
++ *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
++ */
++
++#include <sal/config.h>
++
++#include <cassert>
++#include <cxxabi.h>
++#include <memory>
++#include <mutex>
++#include <typeinfo>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include <dlfcn.h>
++
++#include <rtl/strbuf.hxx>
++#include <rtl/ustring.hxx>
++#include <sal/log.hxx>
++#include <typelib/typedescription.h>
++#include <o3tl/string_view.hxx>
++
++#include "rtti.hxx"
++#include "share.hxx"
++
++namespace {
++
++class Generated {
++public:
++    virtual ~Generated() {};
++
++    virtual std::type_info * get() const = 0;
++};
++
++class GeneratedPlain: public Generated {
++public:
++    GeneratedPlain(std::unique_ptr<std::type_info> && info): info_(std::move(info)) {};
++
++    std::type_info * get() const override { return info_.get(); }
++
++private:
++    std::unique_ptr<std::type_info> info_;
++};
++
++class GeneratedPad: public Generated {
++public:
++    GeneratedPad(std::unique_ptr<char[]> && pad): pad_(std::move(pad)) {};
++
++    ~GeneratedPad() override { get()->~type_info(); }
++
++    std::type_info * get() const override final
++    { return reinterpret_cast<std::type_info *>(pad_.get()); }
++
++private:
++    std::unique_ptr<char[]> pad_;
++};
++
++class RTTI
++{
++    typedef std::unordered_map< OUString, std::type_info * > t_rtti_map;
++
++    t_rtti_map m_rttis;
++    std::vector<OString> m_rttiNames;
++    std::unordered_map<OUString, std::unique_ptr<Generated>> m_generatedRttis;
++
++#if !defined ANDROID
++    void * m_hApp;
++#endif
++
++public:
++    RTTI();
++    ~RTTI();
++
++    std::type_info * getRTTI(typelib_TypeDescription const &);
++};
++
++RTTI::RTTI()
++#if !defined ANDROID
++    : m_hApp( dlopen( nullptr, RTLD_LAZY ) )
++#endif
++{
++}
++
++RTTI::~RTTI()
++{
++#if !defined ANDROID
++    dlclose( m_hApp );
++#endif
++}
++
++std::type_info * RTTI::getRTTI(typelib_TypeDescription const & pTypeDescr)
++{
++    OUString const & unoName = OUString::unacquired(&pTypeDescr.pTypeName);
++
++    t_rtti_map::const_iterator iFind( m_rttis.find( unoName ) );
++    if (iFind != m_rttis.end())
++        return iFind->second;
++
++    std::type_info * rtti;
++
++    // RTTI symbol
++    OStringBuffer buf( 64 );
++    buf.append( "_ZTIN" );
++    sal_Int32 index = 0;
++    do
++    {
++        std::u16string_view token( o3tl::getToken(unoName, 0, '.', index ) );
++        buf.append( static_cast<sal_Int32>(token.size()) );
++        OString c_token( OUStringToOString( token, RTL_TEXTENCODING_ASCII_US ) );
++        buf.append( c_token );
++    }
++    while (index >= 0);
++    buf.append( 'E' );
++
++    OString symName( buf.makeStringAndClear() );
++#if !defined ANDROID
++    rtti = static_cast<std::type_info *>(dlsym( m_hApp, symName.getStr() ));
++#else
++    rtti = static_cast<std::type_info *>(dlsym( RTLD_DEFAULT, symName.getStr() ));
++#endif
++
++    if (rtti)
++    {
++        std::pair< t_rtti_map::iterator, bool > insertion (
++            m_rttis.insert( t_rtti_map::value_type( unoName, rtti ) ) );
++        SAL_WARN_IF( !insertion.second, "bridges", "key " << unoName << " already in rtti map" );
++        return rtti;
++    }
++
++    // try to lookup the symbol in the generated rtti map
++    auto iFind2( m_generatedRttis.find( unoName ) );
++    if (iFind2 != m_generatedRttis.end())
++    {
++        // taking already generated rtti
++        rtti = iFind2->second->get();
++        return rtti;
++    }
++
++    // we must generate it !
++    // symbol and rtti-name is nearly identical,
++    // the symbol is prefixed with _ZTI
++    char const * rttiName = symName.getStr() +4;
++
++    SAL_INFO("bridges", "Generated rtti for " << rttiName);
++
++    std::unique_ptr<Generated> newRtti;
++    switch (pTypeDescr.eTypeClass) {
++    case typelib_TypeClass_EXCEPTION:
++        {
++            typelib_CompoundTypeDescription const & ctd
++                = reinterpret_cast<
++                    typelib_CompoundTypeDescription const &>(
++                        pTypeDescr);
++            if (ctd.pBaseTypeDescription)
++            {
++                // ensure availability of base
++                std::type_info * base_rtti = getRTTI(
++                    ctd.pBaseTypeDescription->aBase);
++                m_rttiNames.emplace_back(OString(rttiName));
++                std::unique_ptr<std::type_info> info(
++                    new __cxxabiv1::__si_class_type_info(
++                       m_rttiNames.back().getStr(), static_cast<__cxxabiv1::__class_type_info *>(base_rtti) ));
++                newRtti.reset(new GeneratedPlain(std::move(info)));
++            }
++            else
++            {
++                // this class has no base class
++                m_rttiNames.emplace_back(OString(rttiName));
++                std::unique_ptr<std::type_info> info(
++                    new __cxxabiv1::__class_type_info(m_rttiNames.back().getStr()));
++                newRtti.reset(new GeneratedPlain(std::move(info)));
++            }
++            break;
++        }
++    case typelib_TypeClass_INTERFACE:
++        {
++            typelib_InterfaceTypeDescription const & itd
++                = reinterpret_cast<
++                   typelib_InterfaceTypeDescription const &>(
++                        pTypeDescr);
++            std::vector<std::type_info *> bases;
++            for (sal_Int32 i = 0; i != itd.nBaseTypes; ++i) {
++                bases.push_back(getRTTI(itd.ppBaseTypes[i]->aBase));
++            }
++            switch (itd.nBaseTypes) {
++            case 0:
++                {
++                    m_rttiNames.emplace_back(OString(rttiName));
++                    std::unique_ptr<std::type_info> info(
++                        new __cxxabiv1::__class_type_info(
++                            m_rttiNames.back().getStr()));
++                    newRtti.reset(new GeneratedPlain(std::move(info)));
++                    break;
++                }
++            case 1:
++                {
++                    m_rttiNames.emplace_back(OString(rttiName));
++                    std::unique_ptr<std::type_info> info(
++                        new __cxxabiv1::__si_class_type_info(
++                            m_rttiNames.back().getStr(),
++                            static_cast<
++                                __cxxabiv1::__class_type_info *>(
++                                    bases[0])));
++                    newRtti.reset(new GeneratedPlain(std::move(info)));
++                    break;
++                }
++            default:
++                {
++                    m_rttiNames.emplace_back(OString(rttiName));
++                    auto pad = std::make_unique<char[]>(
++                        sizeof (__cxxabiv1::__vmi_class_type_info)
++                        + ((itd.nBaseTypes - 1)
++                           * sizeof (
++                               __cxxabiv1::__base_class_type_info)));
++                    __cxxabiv1::__vmi_class_type_info * info
++                       = new(pad.get())
++                            __cxxabiv1::__vmi_class_type_info(
++                                m_rttiNames.back().getStr(),
++                                __cxxabiv1::__vmi_class_type_info::__flags_unknown_mask);
++                    info->__base_count = itd.nBaseTypes;
++                    for (sal_Int32 i = 0; i != itd.nBaseTypes; ++i)
++                    {
++                        info->__base_info[i].__base_type
++                            = static_cast<
++                                __cxxabiv1::__class_type_info *>(
++                                    bases[i]);
++                        info->__base_info[i].__offset_flags
++                           = (__cxxabiv1::__base_class_type_info::__public_mask
++                              | ((8 * i) << __cxxabiv1::__base_class_type_info::__offset_shift));
++                    }
++                    newRtti.reset(new GeneratedPad(std::move(pad)));
++                    break;
++                }
++            }
++            break;
++        }
++    default:
++        assert(false); // cannot happen
++    }
++    rtti = newRtti->get();
++
++    auto insertion(m_generatedRttis.emplace(unoName, std::move(newRtti)));
++    SAL_WARN_IF( !insertion.second, "bridges", "key " << unoName << " already in generated rtti map" );
++
++    return rtti;
++}
++
++}
++
++std::type_info * aix_ppc64::getRtti(typelib_TypeDescription const & type) {
++    static RTTI theRttiFactory;
++    static std::mutex theMutex;
++    std::lock_guard aGuard(theMutex);
++    return theRttiFactory.getRTTI(type);
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/rtti.hxx b/bridges/source/cpp_uno/gcc3_aix_powerpc64/rtti.hxx
+new file mode 100644
+index 000000000..0cfef2ed2
+--- /dev/null
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/rtti.hxx
+@@ -0,0 +1,33 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ *
++ * This file incorporates work covered by the following license notice:
++ *
++ *   Licensed to the Apache Software Foundation (ASF) under one or more
++ *   contributor license agreements. See the NOTICE file distributed
++ *   with this work for additional information regarding copyright
++ *   ownership. The ASF licenses this file to you under the Apache
++ *   License, Version 2.0 (the "License"); you may not use this file
++ *   except in compliance with the License. You may obtain a copy of
++ *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
++ */
++
++#pragma once
++
++#include <sal/config.h>
++
++#include <typeinfo>
++
++#include <typelib/typedescription.h>
++
++namespace aix_ppc64
++{
++std::type_info* getRtti(typelib_TypeDescription const& type);
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/share.hxx b/bridges/source/cpp_uno/gcc3_aix_powerpc64/share.hxx
+new file mode 100644
+index 000000000..8037e6258
+--- /dev/null
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/share.hxx
+@@ -0,0 +1,183 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ *
++ * This file incorporates work covered by the following license notice:
++ *
++ *   Licensed to the Apache Software Foundation (ASF) under one or more
++ *   contributor license agreements. See the NOTICE file distributed
++ *   with this work for additional information regarding copyright
++ *   ownership. The ASF licenses this file to you under the Apache
++ *   License, Version 2.0 (the "License"); you may not use this file
++ *   except in compliance with the License. You may obtain a copy of
++ *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
++ */
++
++#include <sal/config.h>
++
++#include <typeinfo>
++#include <exception>
++
++#include <cxxabi.h> // we need this here for _LIBCPPABI_VERSION, etc
++#include <unwind.h>
++
++#include <config_cxxabi.h>
++#include <uno/any2.h>
++#include <uno/mapping.h>
++
++#if !HAVE_CXXABI_H_CLASS_TYPE_INFO
++// <https://mentorembedded.github.io/cxx-abi/abi.html>,
++// libstdc++-v3/libsupc++/cxxabi.h:
++namespace __cxxabiv1 {
++class __class_type_info: public std::type_info {
++public:
++    explicit __class_type_info(char const * n): type_info(n) {}
++    ~__class_type_info() override;
++};
++}
++#endif
++
++#if !HAVE_CXXABI_H_SI_CLASS_TYPE_INFO
++// <https://mentorembedded.github.io/cxx-abi/abi.html>,
++// libstdc++-v3/libsupc++/cxxabi.h:
++namespace __cxxabiv1 {
++class __si_class_type_info: public __class_type_info {
++public:
++    __class_type_info const * __base_type;
++    explicit __si_class_type_info(
++        char const * n, __class_type_info const *base):
++        __class_type_info(n), __base_type(base) {}
++    ~__si_class_type_info() override;
++};
++}
++#endif
++
++#if !HAVE_CXXABI_H_BASE_CLASS_TYPE_INFO
++// <https://mentorembedded.github.io/cxx-abi/abi.html>,
++// libstdc++-v3/libsupc++/cxxabi.h:
++namespace __cxxabiv1 {
++struct __base_class_type_info {
++    __class_type_info const * __base_type;
++#if defined _GLIBCXX_LLP64
++    long long __offset_flags;
++#else
++    long __offset_flags;
++#endif
++    enum __offset_flags_masks {
++        __virtual_mask = 0x1,
++        __public_mask = 0x2,
++        __offset_shift = 8
++    };
++};
++}
++#endif
++
++#if !HAVE_CXXABI_H_VMI_CLASS_TYPE_INFO
++// <https://mentorembedded.github.io/cxx-abi/abi.html>,
++// libstdc++-v3/libsupc++/cxxabi.h:
++namespace __cxxabiv1 {
++class __vmi_class_type_info: public __class_type_info {
++public:
++    unsigned int __flags;
++    unsigned int __base_count;
++    __base_class_type_info __base_info[1];
++    enum __flags_masks {
++        __non_diamond_repeat_mask = 0x1,
++        __diamond_shaped_mask = 0x2,
++        __flags_unknown_mask = 0x10
++    };
++    explicit __vmi_class_type_info(char const * n, int flags):
++        __class_type_info(n), __flags(flags), __base_count(0) {}
++    ~__vmi_class_type_info() override;
++};
++}
++#endif
++
++#if !HAVE_CXXABI_H_CXA_EXCEPTION
++// <https://mentorembedded.github.io/cxx-abi/abi-eh.html>,
++// libcxxabi/src/cxa_exception.hpp:
++namespace __cxxabiv1 {
++struct __cxa_exception {
++#if defined _LIBCPPABI_VERSION // detect libc++abi
++#if defined __LP64__ || LIBCXXABI_ARM_EHABI
++    void *reserve; // since LLVM 10
++    std::size_t referenceCount;
++#endif
++#endif
++    std::type_info * exceptionType;
++    void (* exceptionDestructor)(void *);
++    void (*unexpectedHandler)(); // std::unexpected_handler dropped from C++17
++    std::terminate_handler terminateHandler;
++    __cxa_exception * nextException;
++    int handlerCount;
++    int handlerSwitchValue;
++    char const * actionRecord;
++    char const * languageSpecificData;
++    void * catchTemp;
++    void * adjustedPtr;
++    _Unwind_Exception unwindHeader;
++};
++}
++#endif
++
++#if !HAVE_CXXABI_H_CXA_EH_GLOBALS
++// <https://mentorembedded.github.io/cxx-abi/abi-eh.html>:
++namespace __cxxabiv1 {
++struct __cxa_eh_globals {
++    __cxa_exception * caughtExceptions;
++    unsigned int uncaughtExceptions;
++};
++}
++#endif
++
++#if !HAVE_CXXABI_H_CXA_GET_GLOBALS
++namespace __cxxabiv1 {
++extern "C" __cxa_eh_globals * __cxa_get_globals() noexcept;
++}
++#endif
++
++#if !HAVE_CXXABI_H_CXA_CURRENT_EXCEPTION_TYPE
++namespace __cxxabiv1 {
++extern "C" std::type_info *__cxa_current_exception_type() noexcept;
++}
++#endif
++
++#if !HAVE_CXXABI_H_CXA_ALLOCATE_EXCEPTION
++namespace __cxxabiv1 {
++extern "C" void * __cxa_allocate_exception(std::size_t thrown_size) noexcept;
++}
++#endif
++
++#if !HAVE_CXXABI_H_CXA_THROW
++namespace __cxxabiv1 {
++extern "C" void __cxa_throw(
++    void * thrown_exception, void * tinfo, void (* dest)(void *))
++    __attribute__((noreturn));
++}
++#endif
++
++namespace CPPU_CURRENT_NAMESPACE
++{
++
++void raiseException(
++    uno_Any * pUnoExc, uno_Mapping * pUno2Cpp );
++
++void fillUnoException(uno_Any *, uno_Mapping * pCpp2Uno);
++}
++
++namespace aix_ppc64
++{
++    enum limits { MAX_GPR_REGS = 8, MAX_FPR_REGS = 13 };
++
++    // The parameter save area starts here in the caller's stack frame. Every parameter has one
++    // doubleword there, also when it is passed in a register.
++    enum { PARAMETER_AREA = 48 };
++
++    bool return_in_hidden_param( typelib_TypeDescriptionReference *pTypeRef );
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/snippet.s b/bridges/source/cpp_uno/gcc3_aix_powerpc64/snippet.s
+new file mode 100644
+index 000000000..58c907338
+--- /dev/null
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/snippet.s
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ */
++
++/*
++ * Entry points for the vtable slots of the proxies. A slot points to a function descriptor
++ * {entry, TOC, environment} made by codeSnippet() in cpp2uno.cxx, and the caller loads the
++ * environment into r11. C++ code cannot read r11, so pass it on in the doubleword at 24(r1) of
++ * the caller's linkage area, which the ABI reserves for the compiler and which Clang and GCC
++ * leave alone. All argument registers go through untouched. There is no stack frame, so
++ * nothing here has to be unwound.
++ */
++
++	.globl	lo_aixSnippetInteger[DS]
++	.globl	.lo_aixSnippetInteger
++	.globl	lo_aixSnippetFloating[DS]
++	.globl	.lo_aixSnippetFloating
++	.extern	.lo_aixExecuteInteger[PR]
++	.extern	.lo_aixExecuteFloating[PR]
++
++	.csect	lo_aixSnippetInteger[DS],3
++	.vbyte	8, .lo_aixSnippetInteger
++	.vbyte	8, TOC[TC0]
++	.vbyte	8, 0
++	.csect	lo_aixSnippetFloating[DS],3
++	.vbyte	8, .lo_aixSnippetFloating
++	.vbyte	8, TOC[TC0]
++	.vbyte	8, 0
++
++	.csect	.lo_aixSnippets[PR],5
++.lo_aixSnippetInteger:
++	std	11, 24(1)
++	b	.lo_aixExecuteInteger[PR]
++.lo_aixSnippetFloating:
++	std	11, 24(1)
++	b	.lo_aixExecuteFloating[PR]
++
++	.toc
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/uno2cpp.cxx b/bridges/source/cpp_uno/gcc3_aix_powerpc64/uno2cpp.cxx
+new file mode 100644
+index 000000000..60b19f608
+--- /dev/null
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/uno2cpp.cxx
+@@ -0,0 +1,512 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/*
++ * This file is part of the LibreOffice project.
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
++ *
++ * This file incorporates work covered by the following license notice:
++ *
++ *   Licensed to the Apache Software Foundation (ASF) under one or more
++ *   contributor license agreements. See the NOTICE file distributed
++ *   with this work for additional information regarding copyright
++ *   ownership. The ASF licenses this file to you under the Apache
++ *   License, Version 2.0 (the "License"); you may not use this file
++ *   except in compliance with the License. You may obtain a copy of
++ *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
++ */
++
++#include <sal/config.h>
++#include <sal/alloca.h>
++
++#include <algorithm>
++#include <exception>
++#include <typeinfo>
++
++#include <com/sun/star/uno/Exception.hpp>
++#include <com/sun/star/uno/RuntimeException.hpp>
++#include <com/sun/star/uno/genfunc.hxx>
++#include <o3tl/runtimetooustring.hxx>
++#include <uno/data.h>
++
++#include "bridge.hxx"
++#include "types.hxx"
++#include "unointerfaceproxy.hxx"
++#include "vtables.hxx"
++
++#include "share.hxx"
++
++#include <stdio.h>
++#include <string.h>
++
++
++using namespace ::com::sun::star::uno;
++
++namespace aix_ppc64
++{
++    bool return_in_hidden_param( typelib_TypeDescriptionReference *pTypeRef )
++    {
++        // every struct is returned in memory, whatever its size
++        return !bridges::cpp_uno::shared::isSimpleType(pTypeRef);
++    }
++}
++
++namespace
++{
++
++struct ReturnRegisters
++{
++    sal_uInt64 r3;
++    double f1;
++};
++
++// slots is an image of the parameter area, with at least eight doublewords.
++//
++// The callee's parameter area has to be at a fixed place above the stack pointer, so extend the
++// stack here in the same way as alloca() does: the new frame gets a copy of the back chain, and
++// that is all that the unwinder needs when an exception passes through.
++__attribute__((noinline)) void callFunction(
++    void const * descriptor, sal_uInt64 const * slots, sal_uInt64 slotCount, double const * fpr,
++    ReturnRegisters * result)
++{
++    sal_uInt64 const frame
++        = (aix_ppc64::PARAMETER_AREA + slotCount * sizeof (sal_uInt64) + 15) & ~sal_uInt64(15);
++    sal_uInt64 oldStack;
++    __asm__ __volatile__(
++        "mr %[oldStack], 1\n\t"
++        "ld 0, 0(1)\n\t"
++        "neg 12, %[frame]\n\t"
++        "stdux 0, 1, 12\n\t"
++        // copy the parameter area
++        "mtctr %[slotCount]\n\t"
++        "addi 11, %[slots], -8\n\t"
++        "addi 12, 1, 40\n\t"
++        "ldu 0, 8(11)\n\t"
++        "stdu 0, 8(12)\n\t"
++        "bdnz $-8\n\t"
++        "lfd 1, 0(%[fpr])\n\t"
++        "lfd 2, 8(%[fpr])\n\t"
++        "lfd 3, 16(%[fpr])\n\t"
++        "lfd 4, 24(%[fpr])\n\t"
++        "lfd 5, 32(%[fpr])\n\t"
++        "lfd 6, 40(%[fpr])\n\t"
++        "lfd 7, 48(%[fpr])\n\t"
++        "lfd 8, 56(%[fpr])\n\t"
++        "lfd 9, 64(%[fpr])\n\t"
++        "lfd 10, 72(%[fpr])\n\t"
++        "lfd 11, 80(%[fpr])\n\t"
++        "lfd 12, 88(%[fpr])\n\t"
++        "lfd 13, 96(%[fpr])\n\t"
++        "ld 3, 0(%[slots])\n\t"
++        "ld 4, 8(%[slots])\n\t"
++        "ld 5, 16(%[slots])\n\t"
++        "ld 6, 24(%[slots])\n\t"
++        "ld 7, 32(%[slots])\n\t"
++        "ld 8, 40(%[slots])\n\t"
++        "ld 9, 48(%[slots])\n\t"
++        "ld 10, 56(%[slots])\n\t"
++        // call through the descriptor; the unwinder looks for this way of restoring r2
++        "std 2, 40(1)\n\t"
++        "ld 0, 0(%[descriptor])\n\t"
++        "ld 11, 16(%[descriptor])\n\t"
++        "mtctr 0\n\t"
++        "ld 2, 8(%[descriptor])\n\t"
++        "bctrl\n\t"
++        "ld 2, 40(1)\n\t"
++        "std 3, 0(%[result])\n\t"
++        "stfd 1, 8(%[result])\n\t"
++        "mr 1, %[oldStack]\n\t"
++        : [oldStack] "=&b" (oldStack)
++        : [frame] "b" (frame), [slotCount] "b" (slotCount), [slots] "b" (slots), [fpr] "b" (fpr),
++          [descriptor] "b" (descriptor), [result] "b" (result)
++        : "r0", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
++          "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13",
++          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
++          "v14", "v15", "v16", "v17", "v18", "v19",
++          "cr0", "cr1", "cr5", "cr6", "cr7", "ctr", "lr", "xer", "memory");
++}
++
++void callVirtualMethod(
++    void * pThis, sal_uInt32 nVtableIndex, void * pRegisterReturn,
++    typelib_TypeClass eReturnType, sal_uInt64 const * pSlots, sal_uInt32 nSlots,
++    double const * pFPR)
++{
++    ReturnRegisters result;
++    callFunction((*static_cast<void ***>(pThis))[nVtableIndex], pSlots, nSlots, pFPR, &result);
++    switch (eReturnType)
++    {
++    case typelib_TypeClass_HYPER:
++    case typelib_TypeClass_UNSIGNED_HYPER:
++        *static_cast<sal_uInt64 *>(pRegisterReturn) = result.r3;
++        break;
++    case typelib_TypeClass_LONG:
++    case typelib_TypeClass_UNSIGNED_LONG:
++    case typelib_TypeClass_ENUM:
++        *static_cast<sal_uInt32 *>(pRegisterReturn) = result.r3;
++        break;
++    case typelib_TypeClass_CHAR:
++    case typelib_TypeClass_SHORT:
++    case typelib_TypeClass_UNSIGNED_SHORT:
++        *static_cast<sal_uInt16 *>(pRegisterReturn) = result.r3;
++        break;
++    case typelib_TypeClass_BOOLEAN:
++    case typelib_TypeClass_BYTE:
++        *static_cast<sal_uInt8 *>(pRegisterReturn) = result.r3;
++        break;
++    case typelib_TypeClass_FLOAT:
++        *static_cast<float *>(pRegisterReturn) = result.f1;
++        break;
++    case typelib_TypeClass_DOUBLE:
++        *static_cast<double *>(pRegisterReturn) = result.f1;
++        break;
++    default:
++        break;
++    }
++}
++
++static void cpp_call(
++    bridges::cpp_uno::shared::UnoInterfaceProxy * pThis,
++    bridges::cpp_uno::shared::VtableSlot  aVtableSlot,
++    typelib_TypeDescriptionReference * pReturnTypeRef,
++    sal_Int32 nParams, typelib_MethodParameter * pParams,
++    void * pUnoReturn, void * pUnoArgs[], uno_Any ** ppUnoExc )
++{
++
++    // image of the parameter area: [complex ret ptr], this, values|ptr ...
++    sal_uInt32 const nSlots = std::max<sal_uInt32>(nParams + 2, aix_ppc64::MAX_GPR_REGS);
++    sal_uInt64 * const pSlots = static_cast<sal_uInt64 *>(alloca(nSlots * sizeof (sal_uInt64)));
++    memset(pSlots, 0, nSlots * sizeof (sal_uInt64));
++    sal_uInt64 * pSlot = pSlots;
++
++    double pFPR[aix_ppc64::MAX_FPR_REGS] = {};
++    sal_uInt32 nFPR = 0;
++
++    // return
++    typelib_TypeDescription * pReturnTypeDescr = 0;
++    TYPELIB_DANGER_GET( &pReturnTypeDescr, pReturnTypeRef );
++    assert(pReturnTypeDescr);
++
++    void * pCppReturn = 0; // if != 0 && != pUnoReturn, needs reconversion
++
++    if (pReturnTypeDescr)
++    {
++        bool bSimpleReturn =!aix_ppc64::return_in_hidden_param(pReturnTypeRef);
++
++        if (bSimpleReturn)
++        {
++            pCppReturn = pUnoReturn; // direct way for simple types
++        }
++        else
++        {
++            // complex return via ptr
++            pCppReturn = (bridges::cpp_uno::shared::relatesToInterfaceType( pReturnTypeDescr )
++                   ? alloca( pReturnTypeDescr->nSize ) : pUnoReturn);
++            *pSlot++ = reinterpret_cast<sal_uInt64>(pCppReturn);
++        }
++    }
++    // push "this" pointer
++        void * pAdjustedThisPtr = reinterpret_cast< void ** >( pThis->getCppI() ) + aVtableSlot.offset;
++    *pSlot++ = reinterpret_cast<sal_uInt64>(pAdjustedThisPtr);
++
++        // Args
++        void ** pCppArgs = (void **)alloca( 3 * sizeof(void *) * nParams );
++    // indices of values this have to be converted (interface conversion cpp<=>uno)
++    sal_Int32 * pTempIndices = (sal_Int32 *)(pCppArgs + nParams);
++    // type descriptions for reconversions
++    typelib_TypeDescription ** ppTempParamTypeDescr = (typelib_TypeDescription **)(pCppArgs + (2 * nParams));
++
++    sal_Int32 nTempIndices   = 0;
++
++
++    for ( sal_Int32 nPos = 0; nPos < nParams; ++nPos )
++    {
++        const typelib_MethodParameter & rParam = pParams[nPos];
++        typelib_TypeDescription * pParamTypeDescr = 0;
++        TYPELIB_DANGER_GET( &pParamTypeDescr, rParam.pTypeRef );
++
++
++        if (!rParam.bOut && bridges::cpp_uno::shared::isSimpleType( pParamTypeDescr ))
++        {
++            uno_copyAndConvertData( pCppArgs[nPos] = alloca(sizeof (sal_uInt64)), pUnoArgs[nPos], pParamTypeDescr,
++                                    pThis->getBridge()->getUno2Cpp() );
++            // integers are extended to 64 bits, a float is left-aligned
++            void * const pArg = pCppArgs[nPos];
++            switch (pParamTypeDescr->eTypeClass)
++            {
++            case typelib_TypeClass_HYPER:
++            case typelib_TypeClass_UNSIGNED_HYPER:
++                *pSlot = static_cast<sal_Int64>(*static_cast<sal_Int64 *>(pArg));
++                break;
++            case typelib_TypeClass_LONG:
++            case typelib_TypeClass_ENUM:
++                *pSlot = static_cast<sal_Int64>(*static_cast<sal_Int32 *>(pArg));
++                break;
++            case typelib_TypeClass_UNSIGNED_LONG:
++                *pSlot = static_cast<sal_Int64>(*static_cast<sal_uInt32 *>(pArg));
++                break;
++            case typelib_TypeClass_SHORT:
++                *pSlot = static_cast<sal_Int64>(*static_cast<sal_Int16 *>(pArg));
++                break;
++            case typelib_TypeClass_CHAR:
++            case typelib_TypeClass_UNSIGNED_SHORT:
++                *pSlot = static_cast<sal_Int64>(*static_cast<sal_uInt16 *>(pArg));
++                break;
++            case typelib_TypeClass_BOOLEAN:
++                *pSlot = static_cast<sal_Int64>(*static_cast<sal_uInt8 *>(pArg));
++                break;
++            case typelib_TypeClass_BYTE:
++                *pSlot = static_cast<sal_Int64>(*static_cast<sal_Int8 *>(pArg));
++                break;
++            case typelib_TypeClass_FLOAT:
++                memcpy(pSlot, pArg, sizeof (float));
++                if (nFPR < aix_ppc64::MAX_FPR_REGS)
++                    pFPR[nFPR++] = *static_cast<float *>(pArg);
++                break;
++            case typelib_TypeClass_DOUBLE:
++                memcpy(pSlot, pArg, sizeof (double));
++                if (nFPR < aix_ppc64::MAX_FPR_REGS)
++                    pFPR[nFPR++] = *static_cast<double *>(pArg);
++                break;
++            default:
++                break;
++            }
++            ++pSlot;
++
++                        // no longer needed
++                        TYPELIB_DANGER_RELEASE( pParamTypeDescr );
++
++        }
++        else // ptr to complex value | ref
++        {
++                        if (! rParam.bIn) // is pure out
++                        {
++                                // cpp out is constructed mem, uno out is not!
++                                uno_constructData(
++                                        pCppArgs[nPos] = alloca( pParamTypeDescr->nSize ),
++                                        pParamTypeDescr );
++                                pTempIndices[nTempIndices] = nPos; // default constructed for cpp call
++                                // will be released at reconversion
++                                ppTempParamTypeDescr[nTempIndices++] = pParamTypeDescr;
++                        }
++                        // is in/inout
++                        else if (bridges::cpp_uno::shared::relatesToInterfaceType( pParamTypeDescr ))
++                        {
++                                uno_copyAndConvertData(
++                                        pCppArgs[nPos] = alloca( pParamTypeDescr->nSize ),
++                                        pUnoArgs[nPos], pParamTypeDescr, pThis->getBridge()->getUno2Cpp() );
++
++                                pTempIndices[nTempIndices] = nPos; // has to be reconverted
++                                // will be released at reconversion
++                                ppTempParamTypeDescr[nTempIndices++] = pParamTypeDescr;
++                        }
++                        else // direct way
++                        {
++                                pCppArgs[nPos] = pUnoArgs[nPos];
++                                // no longer needed
++                                TYPELIB_DANGER_RELEASE( pParamTypeDescr );
++                        }
++                        *pSlot++ = reinterpret_cast<sal_uInt64>(pCppArgs[nPos]);
++        }
++    }
++
++    try
++    {
++        try {
++               callVirtualMethod(
++                        pAdjustedThisPtr, aVtableSlot.index,
++                        pCppReturn, pReturnTypeDescr->eTypeClass,
++                        pSlots, nSlots, pFPR );
++        } catch (css::uno::Exception &) {
++            throw;
++        } catch (std::exception & e) {
++            throw css::uno::RuntimeException(
++                "C++ code threw " + o3tl::runtimeToOUString(typeid(e).name()) + ": "
++                + o3tl::runtimeToOUString(e.what()));
++        } catch (...) {
++            throw css::uno::RuntimeException("C++ code threw unknown exception");
++        }
++        // NO exception occurred...
++        *ppUnoExc = 0;
++
++        // reconvert temporary params
++        for ( ; nTempIndices--; )
++        {
++            sal_Int32 nIndex = pTempIndices[nTempIndices];
++            typelib_TypeDescription * pParamTypeDescr = ppTempParamTypeDescr[nTempIndices];
++
++            if (pParams[nIndex].bIn)
++            {
++                if (pParams[nIndex].bOut) // inout
++                {
++                    uno_destructData( pUnoArgs[nIndex], pParamTypeDescr, 0 ); // destroy uno value
++                    uno_copyAndConvertData( pUnoArgs[nIndex], pCppArgs[nIndex], pParamTypeDescr,
++                                            pThis->getBridge()->getCpp2Uno() );
++                }
++            }
++            else // pure out
++            {
++                uno_copyAndConvertData( pUnoArgs[nIndex], pCppArgs[nIndex], pParamTypeDescr,
++                                        pThis->getBridge()->getCpp2Uno() );
++            }
++            // destroy temp cpp param => cpp: every param was constructed
++            uno_destructData( pCppArgs[nIndex], pParamTypeDescr, cpp_release );
++
++            TYPELIB_DANGER_RELEASE( pParamTypeDescr );
++        }
++        // return value
++        if (pCppReturn && pUnoReturn != pCppReturn)
++        {
++            uno_copyAndConvertData( pUnoReturn, pCppReturn, pReturnTypeDescr,
++                                    pThis->getBridge()->getCpp2Uno() );
++            uno_destructData( pCppReturn, pReturnTypeDescr, cpp_release );
++        }
++    }
++    catch (...)
++    {
++        // fill uno exception
++        CPPU_CURRENT_NAMESPACE::fillUnoException(*ppUnoExc, pThis->getBridge()->getCpp2Uno());
++
++        // temporary params
++        for ( ; nTempIndices--; )
++        {
++            sal_Int32 nIndex = pTempIndices[nTempIndices];
++            // destroy temp cpp param => cpp: every param was constructed
++            uno_destructData( pCppArgs[nIndex], ppTempParamTypeDescr[nTempIndices], cpp_release );
++            TYPELIB_DANGER_RELEASE( ppTempParamTypeDescr[nTempIndices] );
++        }
++        // return type
++        if (pReturnTypeDescr)
++            TYPELIB_DANGER_RELEASE( pReturnTypeDescr );
++    }
++}
++
++}
++
++namespace bridges::cpp_uno::shared {
++
++void unoInterfaceProxyDispatch(
++    uno_Interface * pUnoI, const typelib_TypeDescription * pMemberDescr,
++    void * pReturn, void * pArgs[], uno_Any ** ppException )
++{
++    // is my surrogate
++    bridges::cpp_uno::shared::UnoInterfaceProxy * pThis
++        = static_cast< bridges::cpp_uno::shared::UnoInterfaceProxy *> (pUnoI);
++
++    switch (pMemberDescr->eTypeClass)
++    {
++    case typelib_TypeClass_INTERFACE_ATTRIBUTE:
++    {
++
++        VtableSlot aVtableSlot(
++            getVtableSlot(
++                reinterpret_cast<
++                    typelib_InterfaceAttributeTypeDescription const * >(
++                        pMemberDescr)));
++
++        if (pReturn)
++        {
++            // dependent dispatch
++            cpp_call(
++                pThis, aVtableSlot,
++                ((typelib_InterfaceAttributeTypeDescription *)pMemberDescr)->pAttributeTypeRef,
++                0, 0, // no params
++                pReturn, pArgs, ppException );
++        }
++        else
++        {
++            // is SET
++            typelib_MethodParameter aParam;
++            aParam.pTypeRef =
++                ((typelib_InterfaceAttributeTypeDescription *)pMemberDescr)->pAttributeTypeRef;
++            aParam.bIn      = sal_True;
++            aParam.bOut     = sal_False;
++
++            typelib_TypeDescriptionReference * pReturnTypeRef = 0;
++            OUString aVoidName("void");
++            typelib_typedescriptionreference_new(
++                &pReturnTypeRef, typelib_TypeClass_VOID, aVoidName.pData );
++
++            // dependent dispatch
++                        aVtableSlot.index += 1; //get then set method
++            cpp_call(
++                pThis, aVtableSlot,
++                pReturnTypeRef,
++                1, &aParam,
++                pReturn, pArgs, ppException );
++
++            typelib_typedescriptionreference_release( pReturnTypeRef );
++        }
++
++        break;
++    }
++    case typelib_TypeClass_INTERFACE_METHOD:
++    {
++
++        VtableSlot aVtableSlot(
++            getVtableSlot(
++                reinterpret_cast<
++                    typelib_InterfaceMethodTypeDescription const * >(
++                        pMemberDescr)));
++        switch (aVtableSlot.index)
++        {
++            // standard calls
++        case 1: // acquire uno interface
++            (*pUnoI->acquire)( pUnoI );
++            *ppException = 0;
++            break;
++        case 2: // release uno interface
++            (*pUnoI->release)( pUnoI );
++            *ppException = 0;
++            break;
++        case 0: // queryInterface() opt
++        {
++            typelib_TypeDescription * pTD = 0;
++            TYPELIB_DANGER_GET( &pTD, reinterpret_cast< Type * >( pArgs[0] )->getTypeLibType() );
++            if (pTD)
++            {
++                uno_Interface * pInterface = 0;
++                (*pThis->pBridge->getUnoEnv()->getRegisteredInterface)(
++                    pThis->pBridge->getUnoEnv(),
++                    (void **)&pInterface, pThis->oid.pData, (typelib_InterfaceTypeDescription *)pTD );
++
++                if (pInterface)
++                {
++                    ::uno_any_construct(
++                        reinterpret_cast< uno_Any * >( pReturn ),
++                        &pInterface, pTD, 0 );
++                    (*pInterface->release)( pInterface );
++                    TYPELIB_DANGER_RELEASE( pTD );
++                    *ppException = 0;
++                    break;
++                }
++                TYPELIB_DANGER_RELEASE( pTD );
++            }
++        } // else perform queryInterface()
++        default:
++            // dependent dispatch
++            cpp_call(
++                pThis, aVtableSlot,
++                ((typelib_InterfaceMethodTypeDescription *)pMemberDescr)->pReturnTypeRef,
++                ((typelib_InterfaceMethodTypeDescription *)pMemberDescr)->nParams,
++                ((typelib_InterfaceMethodTypeDescription *)pMemberDescr)->pParams,
++                pReturn, pArgs, ppException );
++        }
++        break;
++    }
++    default:
++    {
++        ::com::sun::star::uno::RuntimeException aExc(
++            "illegal member type description!",
++            ::com::sun::star::uno::Reference< ::com::sun::star::uno::XInterface >() );
++
++        Type const & rExcType = cppu::UnoType<decltype(aExc)>::get();
++        // binary identical null reference
++        ::uno_type_any_construct( *ppException, &aExc, rExcType.getTypeLibType(), 0 );
++    }
++    }
++}
++
++}
++
++/* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+diff --git a/bridges/source/cpp_uno/shared/vtablefactory.cxx b/bridges/source/cpp_uno/shared/vtablefactory.cxx
+index d8dd48977..68cd10427 100644
+--- a/bridges/source/cpp_uno/shared/vtablefactory.cxx
++++ b/bridges/source/cpp_uno/shared/vtablefactory.cxx
+@@ -104,11 +104,13 @@ extern "C" void * allocExec(
+     if (p == MAP_FAILED) {
+         p = nullptr;
+     }
++#if !defined AIX // the snippets are function descriptors, not code
+     else if (mprotect (p, n, PROT_READ | PROT_WRITE | PROT_EXEC) == -1)
+     {
+         munmap (p, n);
+         p = nullptr;
+     }
++#endif
+ #if defined MACOSX
+ done:
+ #endif
+diff --git a/codemaker/source/cppumaker/cpputype.cxx b/codemaker/source/cppumaker/cpputype.cxx
+index 152dbf476..7b948206b 100644
+--- a/codemaker/source/cppumaker/cpputype.cxx
++++ b/codemaker/source/cppumaker/cpputype.cxx
+@@ -1833,7 +1833,7 @@ private:
+ 
+ void PlainStructType::dumpDeclaration(FileStream & out)
+ {
+-    out << "\n#ifdef _WIN32\n#   pragma pack(push, 8)\n#endif\n\n" << indent();
++    out << "\n#ifdef _WIN32\n#   pragma pack(push, 8)\n#elif defined AIX\n#   pragma align(natural)\n#endif\n\n" << indent();
+     out << "struct SAL_DLLPUBLIC_RTTI ";
+     if (canBeWarnUnused(name_))
+         out << "SAL_WARN_UNUSED ";
+@@ -1876,7 +1876,7 @@ void PlainStructType::dumpDeclaration(FileStream & out)
+         }
+     }
+     dec();
+-    out << "};\n\n#ifdef _WIN32\n#   pragma pack(pop)\n#endif\n\n";
++    out << "};\n\n#ifdef _WIN32\n#   pragma pack(pop)\n#elif defined AIX\n#   pragma align(reset)\n#endif\n\n";
+ }
+ 
+ void PlainStructType::dumpHppFile(
+@@ -2233,7 +2233,7 @@ private:
+ 
+ void PolyStructType::dumpDeclaration(FileStream & out)
+ {
+-    out << "\n#ifdef _WIN32\n#   pragma pack(push, 8)\n#endif\n\n" << indent();
++    out << "\n#ifdef _WIN32\n#   pragma pack(push, 8)\n#elif defined AIX\n#   pragma align(natural)\n#endif\n\n" << indent();
+     dumpTemplateHead(out);
+     out << "struct SAL_DLLPUBLIC_RTTI " << id_ << " {\n";
+     inc();
+@@ -2269,7 +2269,7 @@ void PolyStructType::dumpDeclaration(FileStream & out)
+         }
+     }
+     dec();
+-    out << "};\n\n#ifdef _WIN32\n#   pragma pack(pop)\n#endif\n\n";
++    out << "};\n\n#ifdef _WIN32\n#   pragma pack(pop)\n#elif defined AIX\n#   pragma align(reset)\n#endif\n\n";
+ }
+ 
+ void PolyStructType::dumpHppFile(
+@@ -3152,6 +3152,7 @@ void ExceptionType::dumpComprehensiveGetCppuType(FileStream & out)
+ 
+ void ExceptionType::dumpDeclaration(FileStream & out)
+ {
++    out << "\n#ifdef AIX\n#   pragma align(natural)\n#endif\n";
+     out << "\nclass CPPU_GCC_DLLPUBLIC_EXPORT SAL_WARN_UNUSED " << id_;
+     OUString base(entity_->getDirectBase());
+     if (!base.isEmpty()) {
+@@ -3205,7 +3206,7 @@ void ExceptionType::dumpDeclaration(FileStream & out)
+         out << ";\n";
+     }
+     dec();
+-    out << "};\n\n";
++    out << "};\n\n#ifdef AIX\n#   pragma align(reset)\n#endif\n\n";
+ }
+ 
+ bool ExceptionType::dumpBaseMembers(
+diff --git a/configure.ac b/configure.ac
+index 7e0513e8c..8f6c5061b 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1276,6 +1276,17 @@ haiku*)
+     _os=Haiku
+     ;;
+ 
++aix*)
++    using_freetype_fontconfig=yes
++    using_x11=yes
++    test_randr=no
++    dnl With -brtl, the AIX linker finds lib*.so for -l. It rejects undefined symbols by default.
++    LINKFLAGSSHL="-shared -Wl,-brtl"
++    LINKFLAGSNOUNDEFS=
++    PTHREAD_LIBS="-lpthread"
++    _os=AIX
++    ;;
++
+ emscripten)
+     # API currently just exists in headers, not code
+     usable_dlapi=no
+@@ -5229,7 +5240,8 @@ AC_SUBST(USE_LD)
+ AC_SUBST(LD)
+ 
+ HAVE_LD_BSYMBOLIC_FUNCTIONS=
+-if test "$GCC" = "yes" -a "$_os" != Emscripten ; then
++dnl The AIX linker only warns that it ignores unknown -B flags, so the link test would succeed.
++if test "$GCC" = "yes" -a "$_os" != Emscripten -a "$_os" != AIX ; then
+     AC_MSG_CHECKING([for -Bsymbolic-functions linker support])
+     bsymbolic_functions_ldflags_save=$LDFLAGS
+     LDFLAGS="$LDFLAGS -Wl,-Bsymbolic-functions"
+@@ -5570,6 +5582,26 @@ freebsd*)
+     esac
+     ;;
+ 
++aix*)
++    COM=GCC
++    USING_X11=TRUE
++    OS=AIX
++    RTL_OS=AIX
++    P_SEP=:
++
++    dnl Only 64 bit. config.guess and Clang say "powerpc" for both modes.
++    case "$host_cpu" in
++    powerpc|powerpc64)
++        CPUNAME=POWERPC64
++        RTL_ARCH=PowerPC_64
++        PLATFORMID=aix_powerpc64
++        ;;
++    *)
++        AC_MSG_ERROR([Unsupported host_cpu $host_cpu for host_os $host_os])
++        ;;
++    esac
++    ;;
++
+ haiku*)
+     COM=GCC
+     GUIBASE=haiku
+diff --git a/cppu/source/typelib/static_types.cxx b/cppu/source/typelib/static_types.cxx
+index 606d1441a..9cfc79a40 100644
+--- a/cppu/source/typelib/static_types.cxx
++++ b/cppu/source/typelib/static_types.cxx
+@@ -46,6 +46,8 @@ extern "C"
+ 
+ #ifdef _WIN32
+ #pragma pack(push, 8)
++#elif defined AIX
++#pragma align(natural) // else double is only 4 byte aligned after the first member
+ #endif
+ 
+ namespace {
+@@ -66,6 +68,8 @@ struct AlignSize_Impl
+ 
+ #ifdef _WIN32
+ #pragma pack(pop)
++#elif defined AIX
++#pragma align(reset)
+ #endif
+ 
+ // the value of the maximal alignment
+diff --git a/cppu/source/typelib/typelib.cxx b/cppu/source/typelib/typelib.cxx
+index d96ab5c5b..745c4d203 100644
+--- a/cppu/source/typelib/typelib.cxx
++++ b/cppu/source/typelib/typelib.cxx
+@@ -41,6 +41,8 @@ using namespace osl;
+ 
+ #ifdef _WIN32
+ #pragma pack(push, 8)
++#elif defined AIX
++#pragma align(natural) // else double is only 4 byte aligned after the first member
+ #endif
+ 
+ namespace {
+@@ -61,6 +63,8 @@ struct AlignSize_Impl
+ 
+ #ifdef _WIN32
+ #pragma pack(pop)
++#elif defined AIX
++#pragma align(reset)
+ #endif
+ 
+ // the value of the maximal alignment
+diff --git a/cppu/source/uno/check.cxx b/cppu/source/uno/check.cxx
+index 561434aa5..df20a6d87 100644
+--- a/cppu/source/uno/check.cxx
++++ b/cppu/source/uno/check.cxx
+@@ -31,6 +31,8 @@ namespace {
+ 
+ #if defined( _WIN32)
+ #pragma pack(push, 8)
++#elif defined AIX
++#pragma align(natural)
+ #endif
+ 
+ struct C1
+@@ -143,6 +145,8 @@ enum Enum
+ 
+ #ifdef _WIN32
+ #   pragma pack(pop)
++#elif defined AIX
++#   pragma align(reset)
+ #endif
+ 
+ // [-loplugin:fakebool] false positive:
+diff --git a/include/osl/endian.h b/include/osl/endian.h
+index 00ad2352f..f3d9992ce 100644
+--- a/include/osl/endian.h
++++ b/include/osl/endian.h
+@@ -60,6 +60,13 @@ extern "C" {
+ #   elif defined _BIG_ENDIAN
+ #       define OSL_BIGENDIAN
+ #   endif
++#elif defined AIX
++#   include <sys/machine.h>
++#   if BYTE_ORDER == LITTLE_ENDIAN
++#       define OSL_LITENDIAN
++#   elif BYTE_ORDER == BIG_ENDIAN
++#       define OSL_BIGENDIAN
++#   endif
+ #elif defined __sun
+ #   include <sys/isa_defs.h>
+ #   if defined _LITTLE_ENDIAN
+diff --git a/include/sal/alloca.h b/include/sal/alloca.h
+index 87df55c9f..fb296cc21 100644
+--- a/include/sal/alloca.h
++++ b/include/sal/alloca.h
+@@ -25,7 +25,7 @@
+ #define INCLUDED_SAL_ALLOCA_H
+ 
+ #if defined(__sun) || defined(LINUX) || defined(ANDROID) || defined(HAIKU) || defined(MACOSX)      \
+-    || defined(IOS) || defined(__EMSCRIPTEN__)
++    || defined(IOS) || defined(__EMSCRIPTEN__) || defined(AIX)
+ 
+ #ifndef INCLUDED_ALLOCA_H
+ #include <alloca.h>
+diff --git a/include/sal/config.h b/include/sal/config.h
+index b2b71b262..c8414a3e6 100644
+--- a/include/sal/config.h
++++ b/include/sal/config.h
+@@ -48,7 +48,7 @@
+ #endif /* defined _WIN32 */
+ 
+ #if defined(__sun) || defined(LINUX) || defined(NETBSD) || defined(FREEBSD) || defined(OPENBSD)    \
+-    || defined(DRAGONFLY) || defined(ANDROID) || defined(HAIKU)
++    || defined(DRAGONFLY) || defined(ANDROID) || defined(HAIKU) || defined(AIX)
+ #define SAL_UNX
+ #define SAL_DLLEXTENSION ".so"
+ #define SAL_EXEEXTENSION ""
+diff --git a/sal/osl/unx/module.cxx b/sal/osl/unx/module.cxx
+index 0da54f475..a0c74209d 100644
+--- a/sal/osl/unx/module.cxx
++++ b/sal/osl/unx/module.cxx
+@@ -31,10 +31,49 @@
+ #include <limits.h>
+ #include "file_url.hxx"
+ 
++#ifdef AIX
++#include <errno.h>
++#include <sys/ldr.h>
++#include <vector>
++#endif
++
+ static bool getModulePathFromAddress(void * address, rtl_String ** path)
+ {
+     bool result = false;
+-#if HAVE_UNIX_DLAPI
++#if defined AIX
++    // There is no dladdr. A function pointer points to a descriptor in the data section of its
++    // module, a code address points into the text section; accept both.
++    std::vector<char> buf(64 * 1024);
++    while (loadquery(L_GETINFO, buf.data(), buf.size()) == -1)
++    {
++        if (errno != ENOMEM)
++            return false;
++        buf.resize(buf.size() * 2);
++    }
++    auto const addr = reinterpret_cast<sal_uIntPtr>(address);
++    char const * p = buf.data();
++    for (;;)
++    {
++        auto const info = reinterpret_cast<ld_info const *>(p);
++        auto const text = reinterpret_cast<sal_uIntPtr>(info->ldinfo_textorg);
++        auto const data = reinterpret_cast<sal_uIntPtr>(info->ldinfo_dataorg);
++        if ((addr >= text && addr - text < info->ldinfo_textsize)
++            || (addr >= data && addr - data < info->ldinfo_datasize))
++        {
++            // The main program is listed by the name it was started with, maybe without a path.
++            char resolved[PATH_MAX];
++            char const * name = info->ldinfo_filename;
++            if (name[0] != '/' && realpath(name, resolved) != nullptr)
++                name = resolved;
++            rtl_string_newFromStr(path, name);
++            result = true;
++            break;
++        }
++        if (info->ldinfo_next == 0)
++            break;
++        p += info->ldinfo_next;
++    }
++#elif HAVE_UNIX_DLAPI
+     Dl_info dl_info;
+ 
+     result = dladdr(address, &dl_info) != 0;
+diff --git a/sal/osl/unx/system.hxx b/sal/osl/unx/system.hxx
+index f349170ed..dfbe0545e 100644
+--- a/sal/osl/unx/system.hxx
++++ b/sal/osl/unx/system.hxx
+@@ -157,6 +157,17 @@
+ #   define  IOCHANNEL_TRANSFER_BSD_RENO
+ #endif
+ 
++#ifdef AIX
++#   include <strings.h>
++#   include <pthread.h>
++#   include <dlfcn.h>
++#   include <sys/time.h>
++#   include <sys/un.h>
++#   include <netinet/tcp.h>
++#   include <sys/machine.h>
++#   define  LIBPATH "LIBPATH"
++#endif
++
+ #ifdef __sun
+ #   include <shadow.h>
+ #   include <sys/un.h>
+@@ -231,7 +242,7 @@ int macxp_resolveAlias(char *path, int buflen);
+     !defined(__sun) && !defined(MACOSX) && \
+     !defined(OPENBSD) && !defined(DRAGONFLY) && \
+     !defined(IOS) && !defined(ANDROID) && \
+-    !defined(HAIKU) && !defined(__EMSCRIPTEN__)
++    !defined(HAIKU) && !defined(__EMSCRIPTEN__) && !defined(AIX)
+ #   error "Target platform not specified!"
+ #endif
+ 
+diff --git a/solenv/bin/concat-deps.c b/solenv/bin/concat-deps.c
+index 844b8bbd3..2d011669a 100644
+--- a/solenv/bin/concat-deps.c
++++ b/solenv/bin/concat-deps.c
+@@ -23,6 +23,11 @@
+ 
+ #endif
+ 
++#ifdef _AIX
++#define CORE_BIG_ENDIAN
++#undef CORE_LITTLE_ENDIAN
++#endif /* Def _AIX */
++
+ #ifdef _MSC_VER
+ #undef CORE_BIG_ENDIAN
+ #define CORE_LITTLE_ENDIAN
+diff --git a/solenv/gbuild/platform/AIX_POWERPC64_GCC.mk b/solenv/gbuild/platform/AIX_POWERPC64_GCC.mk
+new file mode 100644
+index 000000000..c7041b92f
+--- /dev/null
++++ b/solenv/gbuild/platform/AIX_POWERPC64_GCC.mk
+@@ -0,0 +1,12 @@
++# -*- Mode: makefile-gmake; tab-width: 4; indent-tabs-mode: t -*-
++#
++# This file is part of the LibreOffice project.
++#
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at http://mozilla.org/MPL/2.0/.
++#
++
++include $(GBUILDDIR)/platform/aix.mk
++
++# vim: set noet sw=4:
+diff --git a/solenv/gbuild/platform/aix.mk b/solenv/gbuild/platform/aix.mk
+new file mode 100644
+index 000000000..4efcb2c8f
+--- /dev/null
++++ b/solenv/gbuild/platform/aix.mk
+@@ -0,0 +1,64 @@
++# -*- Mode: makefile-gmake; tab-width: 4; indent-tabs-mode: t -*-
++#
++# This file is part of the LibreOffice project.
++#
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at http://mozilla.org/MPL/2.0/.
++#
++
++# AIX with Clang and the system linker. As for the other Unix systems, except for linking: the
++# objects are XCOFF, and ld knows none of the options of the ELF linkers.
++
++# ar, nm, ld and dump handle only 32 bit objects by default
++export OBJECT_MODE := 64
++
++include $(GBUILDDIR)/platform/unxgcc.mk
++
++gb_LINKEROPTFLAGS :=
++gb_LINKERSTRIPDEBUGFLAGS :=
++
++# -bbigtoc: more than 64 KB of TOC.
++# -bnoipath: record only the file name of a library, not the path it was linked by. The loader
++# then searches LIBPATH and the path given with -blibpath, as there is no $ORIGIN.
++# AIX_EXTRA_LIBPATH (from the environment): directories of libc++ and other libraries.
++gb_LinkTarget_LDFLAGS := \
++	-Wl,-bbigtoc \
++	-Wl,-bnoipath \
++	-Wl,-blibpath:$(INSTROOT)/program:$(if $(AIX_EXTRA_LIBPATH),$(AIX_EXTRA_LIBPATH):)/usr/lib:/lib \
++
++gb_Library_TARGETTYPEFLAGS := -shared
++
++gb_Library__get_rpath :=
++gb_Executable__get_rpath :=
++
++# ld searches -lfoo only as libfoo.a, so give our own libraries by path. It also resolves symbols
++# regardless of the order of the libraries, without --start-group. There are no version scripts;
++# the symbols to export are those with default visibility, Clang makes the list for -shared.
++define gb_LinkTarget__command_dynamiclink
++$(call gb_Helper_abbreviate_dirs,\
++	$(if $(call gb_LinkTarget__NeedsCxxLinker),$(or $(T_CXX),$(gb_CXX)) $(gb_CXX_LINKFLAGS),$(or $(T_CC),$(gb_CC))) \
++		$(if $(filter Library CppunitTest,$(TARGETTYPE)),$(gb_Library_TARGETTYPEFLAGS)) \
++		$(T_LDFLAGS) \
++		$(foreach object,$(COBJECTS),$(call gb_CObject_get_target,$(object))) \
++		$(foreach object,$(CXXOBJECTS),$(call gb_CxxObject_get_target,$(object))) \
++		$(foreach object,$(ASMOBJECTS),$(call gb_AsmObject_get_target,$(object))) \
++		$(foreach object,$(GENCOBJECTS),$(call gb_GenCObject_get_target,$(object))) \
++		$(foreach object,$(GENCXXOBJECTS),$(call gb_GenCxxObject_get_target,$(object))) \
++		$(foreach object,$(GENASMOBJECTS),$(call gb_GenAsmObject_get_target,$(object))) \
++		$(foreach extraobjectlist,$(EXTRAOBJECTLISTS),`cat $(extraobjectlist)`) \
++		$(foreach lib,$(LINKED_STATIC_LIBS),$(call gb_StaticLibrary_get_target,$(lib))) \
++		$(foreach lib,$(LINKED_LIBS),$(call gb_Library_get_target,$(lib))) \
++		$(T_LIBS) \
++		$(if $(call gb_LinkTarget__NeedsCxxLinker),$(T_STDLIBS_CXX)) \
++		-o $(1) \
++	$(if $(SOVERSIONSCRIPT),&& ln -sf ../../program/$(notdir $(1)) $(ILIBTARGET)))
++$(if $(filter Library,$(TARGETTYPE)), $(call gb_Helper_abbreviate_dirs,\
++	echo "SONAME $(notdir $(1))" > $(WORKDIR)/LinkTarget/$(2).exports.tmp; \
++	/usr/bin/dump -X64 -Tv $(1) | awk '/EXP/ { print $$NF }' | LC_ALL=C sort \
++		>> $(WORKDIR)/LinkTarget/$(2).exports.tmp && \
++	$(call gb_Helper_replace_if_different_and_touch,$(WORKDIR)/LinkTarget/$(2).exports.tmp, \
++		$(WORKDIR)/LinkTarget/$(2).exports,$(1))))
++endef
++
++# vim: set noet sw=4:
+diff --git a/solenv/gbuild/platform/com_GCC_defs.mk b/solenv/gbuild/platform/com_GCC_defs.mk
+index 31900e8b9..55d5b9d9d 100644
+--- a/solenv/gbuild/platform/com_GCC_defs.mk
++++ b/solenv/gbuild/platform/com_GCC_defs.mk
+@@ -305,6 +305,8 @@ gb_Executable_EXT_for_build :=
+ 
+ ifeq ($(OS_FOR_BUILD),MACOSX)
+ gb_Helper_LIBRARY_PATH_VAR := DYLD_LIBRARY_PATH
++else ifeq ($(OS_FOR_BUILD),AIX)
++gb_Helper_LIBRARY_PATH_VAR := LIBPATH
+ else ifeq ($(OS_FOR_BUILD),WNT)
+ # In theory possible if cross-compiling to some Unix from Windows,
+ # in practice strongly discouraged to even try that

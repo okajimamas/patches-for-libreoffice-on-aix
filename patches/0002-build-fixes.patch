@@ -1,0 +1,862 @@
+diff --git a/RepositoryExternal.mk b/RepositoryExternal.mk
+index 978f2050c..f21a13d50 100644
+--- a/RepositoryExternal.mk
++++ b/RepositoryExternal.mk
+@@ -1405,7 +1405,7 @@ $(eval $(call gb_Helper_register_packages_for_install,ooo,\
+ endif
+ 
+ define gb_LinkTarget__use_fontconfig
+-ifeq ($(OS),LINUX)
++ifneq ($(filter AIX LINUX,$(OS)),)
+ $(call gb_LinkTarget_use_package,$(1),fontconfig)
+ else
+ $(call gb_LinkTarget_use_external_project,$(1),fontconfig)
+@@ -1498,7 +1498,8 @@ $(eval $(call gb_Helper_register_packages_for_install,ooo, \
+ ifeq ($(OS)$(DISABLE_DYNLOADING),ANDROID)
+ gb_ICU_suffix:=lo
+ else
+-gb_ICU_suffix:=
++# the libraries refer to each other as libicuuc$(ICU_MAJOR).a etc. on AIX, so use the same names
++gb_ICU_suffix:=$(if $(filter AIX,$(OS)),$(ICU_MAJOR))
+ endif
+ 
+ define gb_LinkTarget__use_icu_headers
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/cpp2uno.cxx b/bridges/source/cpp_uno/gcc3_aix_powerpc64/cpp2uno.cxx
+index 8780a66d2..f02042e55 100644
+--- a/bridges/source/cpp_uno/gcc3_aix_powerpc64/cpp2uno.cxx
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/cpp2uno.cxx
+@@ -19,6 +19,7 @@
+ 
+ 
+ #include <com/sun/star/uno/genfunc.hxx>
++#include <sal/alloca.h>
+ #include <sal/log.hxx>
+ #include <uno/data.h>
+ #include <typelib/typedescription.hxx>
+@@ -524,10 +525,16 @@ bridges::cpp_uno::shared::VtableFactory::initializeBlock(
+ }
+ 
+ unsigned char * bridges::cpp_uno::shared::VtableFactory::addLocalFunctions(
+-    Slot ** slots, unsigned char * code, sal_PtrDiff writetoexecdiff,
++    Slot ** slots, unsigned char * code,
++#ifdef USE_DOUBLE_MMAP
++    sal_PtrDiff writetoexecdiff,
++#endif
+     typelib_InterfaceTypeDescription const * type, sal_Int32 functionOffset,
+     sal_Int32 functionCount, sal_Int32 vtableOffset)
+ {
++#ifndef USE_DOUBLE_MMAP
++    constexpr sal_PtrDiff writetoexecdiff = 0;
++#endif
+      (*slots) -= functionCount;
+      Slot * s = *slots;
+ 
+diff --git a/bridges/source/cpp_uno/gcc3_aix_powerpc64/uno2cpp.cxx b/bridges/source/cpp_uno/gcc3_aix_powerpc64/uno2cpp.cxx
+index 60b19f608..a0222b414 100644
+--- a/bridges/source/cpp_uno/gcc3_aix_powerpc64/uno2cpp.cxx
++++ b/bridges/source/cpp_uno/gcc3_aix_powerpc64/uno2cpp.cxx
+@@ -66,6 +66,8 @@ struct ReturnRegisters
+ // The callee's parameter area has to be at a fixed place above the stack pointer, so extend the
+ // stack here in the same way as alloca() does: the new frame gets a copy of the back chain, and
+ // that is all that the unwinder needs when an exception passes through.
++// The "unwind" clobber tells Clang that the call can throw; without it Clang drops the handlers of
++// the callers.
+ __attribute__((noinline)) void callFunction(
+     void const * descriptor, sal_uInt64 const * slots, sal_uInt64 slotCount, double const * fpr,
+     ReturnRegisters * result)
+@@ -124,7 +126,7 @@ __attribute__((noinline)) void callFunction(
+           "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13",
+           "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
+           "v14", "v15", "v16", "v17", "v18", "v19",
+-          "cr0", "cr1", "cr5", "cr6", "cr7", "ctr", "lr", "xer", "memory");
++          "cr0", "cr1", "cr5", "cr6", "cr7", "ctr", "lr", "xer", "memory", "unwind");
+ }
+ 
+ void callVirtualMethod(
+diff --git a/cppu/source/helper/purpenv/helper_purpenv_Proxy.cxx b/cppu/source/helper/purpenv/helper_purpenv_Proxy.cxx
+index fc4f82daf..44f5d3229 100644
+--- a/cppu/source/helper/purpenv/helper_purpenv_Proxy.cxx
++++ b/cppu/source/helper/purpenv/helper_purpenv_Proxy.cxx
+@@ -20,6 +20,7 @@
+ 
+ #include "Proxy.hxx"
+ 
++#include <sal/alloca.h>
+ #include <sal/log.hxx>
+ #include <uno/dispatcher.h>
+ #include <typelib/typedescription.hxx>
+diff --git a/cppuhelper/source/tdmgr.cxx b/cppuhelper/source/tdmgr.cxx
+index 76008ad6b..c02a292f6 100644
+--- a/cppuhelper/source/tdmgr.cxx
++++ b/cppuhelper/source/tdmgr.cxx
+@@ -19,6 +19,7 @@
+ 
+ 
+ #include <sal/config.h>
++#include <sal/alloca.h>
+ #include <sal/log.hxx>
+ 
+ #include <vector>
+diff --git a/desktop/scripts/soffice.sh b/desktop/scripts/soffice.sh
+index 1f3c4cd1f..63b92234b 100755
+--- a/desktop/scripts/soffice.sh
++++ b/desktop/scripts/soffice.sh
+@@ -156,6 +156,11 @@ OpenBSD)
+         export JAVA_HOME
+     fi
+     ;;
++AIX)
++    # The libraries record the build directory as their search path, and there is no $ORIGIN.
++    LIBPATH="$sd_prog${LIBPATH:+:$LIBPATH}"
++    export LIBPATH
++    ;;
+ NetBSD|DragonFly)
+ # this is a temporary hack until we can live with the default search paths
+     LD_LIBRARY_PATH="$sd_prog${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+diff --git a/external/Module_external.mk b/external/Module_external.mk
+index 0f4efd68b..b5366c192 100644
+--- a/external/Module_external.mk
++++ b/external/Module_external.mk
+@@ -10,7 +10,7 @@
+ $(eval $(call gb_Module_Module,external))
+ 
+ $(eval $(call gb_Module_add_moduledirs,external,\
+-	$(call gb_Helper_optional,XMLSEC,xmlsec) \
++	$(if $(filter WNT,$(OS))$(ENABLE_NSS)$(ENABLE_OPENSSL),$(call gb_Helper_optional,XMLSEC,xmlsec)) \
+ 	$(call gb_Helper_optional,ABW,libabw) \
+ 	$(call gb_Helper_optional,AFDKO,afdko) \
+ 	$(call gb_Helper_optional,ARGON2,argon2) \
+diff --git a/external/argon2/ExternalProject_argon2.mk b/external/argon2/ExternalProject_argon2.mk
+index 80d6b0596..0c04300c2 100644
+--- a/external/argon2/ExternalProject_argon2.mk
++++ b/external/argon2/ExternalProject_argon2.mk
+@@ -45,6 +45,7 @@ $(call gb_ExternalProject_get_state_target,argon2,build):
+ 		CFLAGS="$(CFLAGS) $(if $(filter-out WNT MACOSX,$(OS)),-fvisibility=hidden) -fPIC" \
+ 		MAKEFLAGS= $(MAKE) \
+ 			OPTTARGET=$(if $(filter X86_64,$(CPUNAME)),x86-64,forcefail) \
++			$(if $(filter AIX,$(OS)),LIB_EXT=so LIB_CFLAGS="-shared -fPIC -DA2_VISCTL=1") \
+ 		$(if $(CROSS_COMPILING),,&& $(MAKE) test) \
+ 	)
+ 	$(call gb_Trace_EndRange,argon2,EXTERNAL)
+diff --git a/external/expat/ExternalProject_expat.mk b/external/expat/ExternalProject_expat.mk
+index 5a6f8ebee..4b66e517e 100644
+--- a/external/expat/ExternalProject_expat.mk
++++ b/external/expat/ExternalProject_expat.mk
+@@ -21,6 +21,7 @@ $(call gb_ExternalProject_get_state_target,expat,configure) :
+ 			--without-dev-urandom --without-getentropy \
+ 			--without-sys-getrandom --without-getrandom\
+ 			$(if $(filter LINUX ANDROID,$(OS)),--with-sys-getrandom) \
++			$(if $(filter AIX,$(OS)),--with-dev-urandom) \
+ 			$(if $(filter EMSCRIPTEN MACOSX,$(OS)),--with-getentropy) \
+ 			$(gb_CONFIGURE_PLATFORMS) \
+ 			$(if $(CROSS_COMPILING),$(if $(filter INTEL ARM,$(CPUNAME)),ac_cv_c_bigendian=no)) \
+diff --git a/external/expat/StaticLibrary_expat.mk b/external/expat/StaticLibrary_expat.mk
+index d665703e0..e7817ed5d 100644
+--- a/external/expat/StaticLibrary_expat.mk
++++ b/external/expat/StaticLibrary_expat.mk
+@@ -56,6 +56,10 @@ else ifneq ($(filter EMSCRIPTEN MACOSX,$(OS)),)
+ $(eval $(call gb_StaticLibrary_add_generated_cobjects,expat,\
+ 	UnpackedTarball/expat/lib/random_getentropy \
+ ))
++else ifeq ($(OS),AIX)
++$(eval $(call gb_StaticLibrary_add_generated_cobjects,expat,\
++	UnpackedTarball/expat/lib/random_dev_urandom \
++))
+ else
+ $(eval $(call gb_StaticLibrary_add_generated_cobjects,expat,\
+ 	UnpackedTarball/expat/lib/random_getrandom \
+diff --git a/external/fontconfig/ExternalProject_fontconfig.mk b/external/fontconfig/ExternalProject_fontconfig.mk
+index 6ac0b4691..76ed37b33 100644
+--- a/external/fontconfig/ExternalProject_fontconfig.mk
++++ b/external/fontconfig/ExternalProject_fontconfig.mk
+@@ -27,7 +27,7 @@ $(call gb_ExternalProject_get_state_target,fontconfig,build) :
+ 		$(if $(filter -fsanitize=undefined,$(CC)),CC='$(CC) -fno-sanitize=function') \
+ 		CFLAGS="$(CFLAGS) \
+ 			$(call gb_ExternalProject_get_build_flags,fontconfig) \
+-			$(if $(filter-out MACOSX,$(OS)),$(gb_VISIBILITY_FLAGS)) \
++			$(if $(filter-out MACOSX AIX,$(OS)),$(gb_VISIBILITY_FLAGS)) \
+ 			$(if $(filter EMSCRIPTEN,$(OS)),-pthread)" \
+ 			$(if $(filter ANDROID,$(OS)),LIBS="-lm") \
+ 		$(if $(filter EMSCRIPTEN,$(OS)),LIBXML2_CFLAGS="$(LIBXML_CFLAGS)" LIBXML2_LIBS="$(LIBXML_LIBS)") \
+diff --git a/external/fontconfig/UnpackedTarball_fontconfig.mk b/external/fontconfig/UnpackedTarball_fontconfig.mk
+index fdc476da3..96df4c9e5 100644
+--- a/external/fontconfig/UnpackedTarball_fontconfig.mk
++++ b/external/fontconfig/UnpackedTarball_fontconfig.mk
+@@ -25,6 +25,14 @@ $(eval $(call gb_UnpackedTarball_add_patches,fontconfig,\
+ ))
+ endif
+ 
++# the AIX linker knows no -soname
++ifeq ($(OS),AIX)
++$(eval $(call gb_UnpackedTarball_set_post_action,fontconfig,\
++	sed -e 's/ -Wl$(COMMA)-soname -Wl$(COMMA)libfontconfig-lo[^ ]*$$$$//' src/Makefile.in > src/Makefile.in.new && \
++	mv src/Makefile.in.new src/Makefile.in \
++))
++endif
++
+ ifeq ($(OS)-$(ENABLE_HEADLESS),WNT-TRUE)
+ 
+ $(eval $(call gb_UnpackedTarball_add_patches,fontconfig,\
+diff --git a/external/icu/ExternalPackage_icu.mk b/external/icu/ExternalPackage_icu.mk
+index dcd4da216..92503b42b 100644
+--- a/external/icu/ExternalPackage_icu.mk
++++ b/external/icu/ExternalPackage_icu.mk
+@@ -32,6 +32,11 @@ $(eval $(call gb_ExternalPackage_add_files,icu,$(LIBO_LIB_FOLDER),\
+ 	source/lib/libicui18nlo.so \
+ ))
+ 
++else ifeq ($(OS),AIX)
++
++# the shared objects are members of the .a files
++$(eval $(call gb_ExternalPackage_add_file,icu,$(LIBO_LIB_FOLDER)/libicui18n$(ICU_MAJOR).a,source/lib/libicui18n$(icu_VERSION).a))
++
+ else # $(OS) != WNT/ANDROID
+ 
+ $(eval $(call gb_ExternalPackage_add_file,icu,$(LIBO_LIB_FOLDER)/libicui18n$(gb_Library_DLLEXT).$(ICU_MAJOR),source/lib/libicui18n$(gb_Library_DLLEXT).$(icu_VERSION)))
+diff --git a/external/icu/ExternalPackage_icu_ure.mk b/external/icu/ExternalPackage_icu_ure.mk
+index fefe71afd..bf8d8106b 100644
+--- a/external/icu/ExternalPackage_icu_ure.mk
++++ b/external/icu/ExternalPackage_icu_ure.mk
+@@ -37,6 +37,12 @@ $(eval $(call gb_ExternalPackage_add_files,icu_ure,$(LIBO_URE_LIB_FOLDER),\
+ 	source/lib/libicuuclo.so \
+ ))
+ 
++else ifeq ($(OS),AIX)
++
++# the shared objects are members of the .a files
++$(eval $(call gb_ExternalPackage_add_file,icu_ure,$(LIBO_URE_LIB_FOLDER)/libicudata$(ICU_MAJOR).a,source/lib/libicudata$(icu_VERSION).a))
++$(eval $(call gb_ExternalPackage_add_file,icu_ure,$(LIBO_URE_LIB_FOLDER)/libicuuc$(ICU_MAJOR).a,source/lib/libicuuc$(icu_VERSION).a))
++
+ else # $(OS) != WNT/ANDROID
+ 
+ $(eval $(call gb_ExternalPackage_add_file,icu_ure,$(LIBO_URE_LIB_FOLDER)/libicudata$(gb_Library_DLLEXT).$(ICU_MAJOR),source/lib/libicudata$(gb_Library_DLLEXT).$(icu_VERSION)))
+diff --git a/external/liborcus/ExternalProject_liborcus.mk b/external/liborcus/ExternalProject_liborcus.mk
+index d6a955cc4..f6b67429b 100644
+--- a/external/liborcus/ExternalProject_liborcus.mk
++++ b/external/liborcus/ExternalProject_liborcus.mk
+@@ -45,6 +45,10 @@ endif
+ ifeq ($(OS),ANDROID)
+ liborcus_LIBS+=$(gb_STDLIBS)
+ endif
++# the AIX linker does not allow undefined symbols, and libboost_iostreams needs zlib
++ifeq ($(OS)-$(SYSTEM_ZLIB),AIX-)
++liborcus_LIBS+=$(ZLIB_LIBS)
++endif
+ 
+ liborcus_CPPFLAGS=$(CPPFLAGS)
+ ifeq ($(SYSTEM_ZLIB),)
+diff --git a/external/poppler/StaticLibrary_poppler.mk b/external/poppler/StaticLibrary_poppler.mk
+index 3a64d02a3..309115eee 100644
+--- a/external/poppler/StaticLibrary_poppler.mk
++++ b/external/poppler/StaticLibrary_poppler.mk
+@@ -14,6 +14,7 @@ $(eval $(call gb_StaticLibrary_use_unpacked,poppler,poppler))
+ $(eval $(call gb_StaticLibrary_set_precompiled_header,poppler,external/poppler/inc/pch/precompiled_poppler))
+ 
+ $(eval $(call gb_StaticLibrary_use_externals,poppler,\
++	$(if $(filter AIX,$(OS)),fontconfig) \
+ 	libjpeg \
+ 	zlib \
+ ))
+diff --git a/external/poppler/UnpackedTarball_poppler.mk b/external/poppler/UnpackedTarball_poppler.mk
+index 42b6e479c..156451c3d 100644
+--- a/external/poppler/UnpackedTarball_poppler.mk
++++ b/external/poppler/UnpackedTarball_poppler.mk
+@@ -16,6 +16,7 @@ $(eval $(call gb_UnpackedTarball_set_patchlevel,poppler,0))
+ $(eval $(call gb_UnpackedTarball_add_patches,poppler,\
+ 	external/poppler/disable-freetype.patch.1 \
+ 	external/poppler/poppler-config.patch.1 \
++	external/poppler/aix.patch.1 \
+ ))
+ 
+ ifneq ($(filter -fsanitize=%,$(CC)),)
+diff --git a/external/poppler/aix.patch.1 b/external/poppler/aix.patch.1
+new file mode 100644
+index 000000000..b59a28793
+--- /dev/null
++++ b/external/poppler/aix.patch.1
+@@ -0,0 +1,39 @@
++--- a/config.h
+++++ b/config.h
++@@ -70,7 +70,9 @@
++ 
++ #if !defined(_WIN32)
++ /* Defines if timegm is available on your system */
+++#ifndef _AIX
++ #define HAVE_TIMEGM 1
+++#endif
++ #endif
++ 
++ #if !defined(_WIN32)
++--- a/goo/gfile.cc
+++++ b/goo/gfile.cc
++@@ -62,6 +62,16 @@
++ inline constexpr bool has_st_mtimespec = requires(const T &s) { s.st_mtimespec; };
++ 
++ template<typename Stat>
+++#ifdef _AIX
+++// st_mtim is of type st_timespec there
+++struct timespec mtim(const Stat &stbuf)
+++{
+++    struct timespec ts = {};
+++    ts.tv_sec = stbuf.st_mtim.tv_sec;
+++    ts.tv_nsec = stbuf.st_mtim.tv_nsec;
+++    return ts;
+++}
+++#else
++ const struct timespec &mtim(const Stat &stbuf)
++ {
++     static_assert(has_st_mtim<Stat> || has_st_mtimespec<Stat>, "stat must contain st_mtim or st_mtimespec");
++@@ -73,6 +83,7 @@
++         return stbuf.st_mtimespec;
++     }
++ }
+++#endif
++ 
++ }
++ 
+diff --git a/external/redland/ExternalProject_raptor.mk b/external/redland/ExternalProject_raptor.mk
+index 4651be922..474c78092 100644
+--- a/external/redland/ExternalProject_raptor.mk
++++ b/external/redland/ExternalProject_raptor.mk
+@@ -35,7 +35,7 @@ $(call gb_ExternalProject_get_state_target,raptor,build):
+ 		    $(if $(filter LINUX FREEBSD,$(OS)),$(strip -Wl,-z,origin -Wl,-rpath,\$$$$ORIGIN -Wl,-rpath-link,$(INSTROOT)/$(LIBO_URE_LIB_FOLDER))) \
+ 		    $(if $(SYSBASE),$(if $(filter LINUX SOLARIS,$(OS)),-L$(SYSBASE)/lib -L$(SYSBASE)/usr/lib -lpthread -ldl)))' \
+ 		CPPFLAGS="$(if $(SYSBASE),-I$(SYSBASE)/usr/include) $(gb_EMSCRIPTEN_CPPFLAGS)" \
+-		ICU_LIBS='$(if $(filter-out MACOSX,$(OS)),$(ICU_LIBS))' \
++		ICU_LIBS='$(if $(filter AIX,$(OS)),$(patsubst -licu%,-licu%$(ICU_MAJOR),$(ICU_LIBS)),$(if $(filter-out MACOSX,$(OS)),$(ICU_LIBS)))' \
+ 		$(gb_RUN_CONFIGURE) ./configure --disable-gtk-doc \
+ 			--enable-parsers="rdfxml" \
+ 			--without-www \
+diff --git a/external/zxing/StaticLibrary_zxing.mk b/external/zxing/StaticLibrary_zxing.mk
+index 6656b8958..7e6aa9023 100644
+--- a/external/zxing/StaticLibrary_zxing.mk
++++ b/external/zxing/StaticLibrary_zxing.mk
+@@ -61,9 +61,6 @@ $(eval $(call gb_StaticLibrary_add_generated_exception_objects,zxing,\
+ 	UnpackedTarball/zxing/core/src/WriteBarcode \
+ 	UnpackedTarball/zxing/core/src/ZXingC \
+ 	UnpackedTarball/zxing/core/src/ZXingCpp \
+-	UnpackedTarball/zxing/core/src/maxicode/MCBitMatrixParser \
+-	UnpackedTarball/zxing/core/src/maxicode/MCDecoder \
+-	UnpackedTarball/zxing/core/src/maxicode/MCReader \
+ 	UnpackedTarball/zxing/core/src/oned/ODCodabarReader \
+ 	UnpackedTarball/zxing/core/src/oned/ODCodabarWriter \
+ 	UnpackedTarball/zxing/core/src/oned/ODCode128Reader \
+@@ -130,4 +127,14 @@ $(eval $(call gb_StaticLibrary_add_generated_cobjects,zxing,\
+ 	UnpackedTarball/zxing/core/src/libzint/vector \
+ ))
+ 
++# These belong to the readers, which are switched off, and need functions that are left out then. The
++# AIX linker does not allow that.
++ifneq ($(OS),AIX)
++$(eval $(call gb_StaticLibrary_add_generated_exception_objects,zxing,\
++	UnpackedTarball/zxing/core/src/maxicode/MCBitMatrixParser \
++	UnpackedTarball/zxing/core/src/maxicode/MCDecoder \
++	UnpackedTarball/zxing/core/src/maxicode/MCReader \
++))
++endif
++
+ # vim: set noet sw=4 ts=4:
+diff --git a/formula/source/core/api/FormulaCompiler.cxx b/formula/source/core/api/FormulaCompiler.cxx
+index 4cf6acd1d..a5f1aefcd 100644
+--- a/formula/source/core/api/FormulaCompiler.cxx
++++ b/formula/source/core/api/FormulaCompiler.cxx
+@@ -16,6 +16,7 @@
+  *   except in compliance with the License. You may obtain a copy of
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
++#include <sal/alloca.h>
+ #include <sal/macros.h>
+ #include <sal/log.hxx>
+ #include <rtl/math.hxx>
+diff --git a/i18npool/source/transliteration/transliteration_body.cxx b/i18npool/source/transliteration/transliteration_body.cxx
+index f4679571d..31a952ac5 100644
+--- a/i18npool/source/transliteration/transliteration_body.cxx
++++ b/i18npool/source/transliteration/transliteration_body.cxx
+@@ -21,6 +21,7 @@
+ #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+ #endif
+ 
++#include <sal/alloca.h>
+ #include <rtl/ref.hxx>
+ #include <i18nutil/casefolding.hxx>
+ #include <i18nutil/unicode.hxx>
+diff --git a/include/LibreOfficeKit/LibreOfficeKitInit.h b/include/LibreOfficeKit/LibreOfficeKitInit.h
+index 2192322c7..913aa90f7 100644
+--- a/include/LibreOfficeKit/LibreOfficeKitInit.h
++++ b/include/LibreOfficeKit/LibreOfficeKitInit.h
+@@ -18,7 +18,7 @@
+ #  define LOK_TOLERATE_UNUSED
+ #endif
+ 
+-#if defined(__linux__) || defined (__FreeBSD__) ||\
++#if defined(__linux__) || defined (__FreeBSD__) || defined(_AIX) ||\
+     defined(_WIN32) || defined(__APPLE__) || defined (__NetBSD__) ||\
+     defined (__sun) || defined(__OpenBSD__) || defined(__EMSCRIPTEN__)
+ 
+diff --git a/include/comphelper/crashzone.hxx b/include/comphelper/crashzone.hxx
+index c4e87e6b7..22cc16451 100644
+--- a/include/comphelper/crashzone.hxx
++++ b/include/comphelper/crashzone.hxx
+@@ -39,7 +39,7 @@ template <typename Dummy> class CrashZone
+ // increasing, so will eventually overflow, so the underlying type better be unsigned, which
+ // sig_atomic_t is not guaranteed to be:
+ #if !defined ARM32 || (defined ARM32 && defined __ARM_PCS_VFP)
+-    using AtomicCounter = std::atomic<std::make_unsigned_t<std::sig_atomic_t>>;
++    using AtomicCounter = std::atomic<std::make_unsigned_t<std::remove_volatile_t<std::sig_atomic_t>>>;
+     static_assert(AtomicCounter::is_always_lock_free);
+ #else
+     using AtomicCounter = volatile std::make_unsigned_t<std::sig_atomic_t>;
+diff --git a/sal/osl/unx/file_error_transl.cxx b/sal/osl/unx/file_error_transl.cxx
+index 539d4ccfc..fcfca18d3 100644
+--- a/sal/osl/unx/file_error_transl.cxx
++++ b/sal/osl/unx/file_error_transl.cxx
+@@ -140,8 +140,10 @@ oslFileError oslTranslateFileError(int Errno)
+ #endif
+             return osl_File_E_NOSYS;
+ 
++#if ENOTEMPTY != EEXIST // they are the same on AIX
+         case ENOTEMPTY:
+             return osl_File_E_NOTEMPTY;
++#endif
+ 
+         case ELOOP:
+             return osl_File_E_LOOP;
+diff --git a/sal/osl/unx/file_misc.cxx b/sal/osl/unx/file_misc.cxx
+index 500a26a04..341084e21 100644
+--- a/sal/osl/unx/file_misc.cxx
++++ b/sal/osl/unx/file_misc.cxx
+@@ -473,6 +473,10 @@ static oslFileError osl_psz_removeDirectory( const char* pszPath )
+     {
+         nRet=errno;
+         SAL_INFO("sal.file", "rmdir(" << pszPath << "): " << UnixErrnoString(nRet));
++#if ENOTEMPTY == EEXIST // on AIX
++        if (nRet == EEXIST)
++            return osl_File_E_NOTEMPTY;
++#endif
+         return oslTranslateFileError(nRet);
+     }
+     else
+diff --git a/sal/osl/unx/file_volume.cxx b/sal/osl/unx/file_volume.cxx
+index a5b98aa58..ac5266bb2 100644
+--- a/sal/osl/unx/file_volume.cxx
++++ b/sal/osl/unx/file_volume.cxx
+@@ -43,7 +43,13 @@
+ #define FREEBSD 1
+ #endif
+ 
+-#if defined(__sun)
++#if defined(AIX)
++
++#include <string.h>
++#include <sys/statvfs.h>
++#define  HAVE_STATFS_H
++
++#elif defined(__sun)
+ 
+ #include <sys/mnttab.h>
+ #include <sys/statvfs.h>
+@@ -162,6 +168,16 @@ oslFileError osl_getVolumeInformation( rtl_uString* ustrDirectoryURL, oslVolumeI
+ #   define OSL_detail_STATFS_IS_CASE_PRESERVING_FS(a) ((OSL_detail_MSDOS_SUPER_MAGIC != (a).f_type))
+ #endif /* LINUX */
+ 
++#if defined(AIX)
++#   define OSL_detail_STATFS_STRUCT                   struct statvfs
++#   define OSL_detail_STATFS(dir, sfs)                statvfs((dir), (sfs))
++#   define OSL_detail_STATFS_BLKSIZ(a)                (static_cast<sal_uInt64>((a).f_frsize))
++#   define OSL_detail_STATFS_TYPENAME(a)              ((a).f_basetype)
++#   define OSL_detail_STATFS_ISREMOTE(a)              (strncmp((a).f_basetype, "nfs", 3) == 0) // also nfs3, nfs4
++#   define OSL_detail_STATFS_IS_CASE_SENSITIVE_FS(a)  (true)
++#   define OSL_detail_STATFS_IS_CASE_PRESERVING_FS(a) (true)
++#endif /* AIX */
++
+ #if defined(__sun)
+ #   define OSL_detail_STATFS_STRUCT                   struct statvfs
+ #   define OSL_detail_STATFS(dir, sfs)                statvfs((dir), (sfs))
+diff --git a/sal/osl/unx/system.hxx b/sal/osl/unx/system.hxx
+index dfbe0545e..c7f611402 100644
+--- a/sal/osl/unx/system.hxx
++++ b/sal/osl/unx/system.hxx
+@@ -166,6 +166,7 @@
+ #   include <netinet/tcp.h>
+ #   include <sys/machine.h>
+ #   define  LIBPATH "LIBPATH"
++#   define  AF_IPX AF_NETWARE
+ #endif
+ 
+ #ifdef __sun
+diff --git a/sal/osl/unx/uunxapi.cxx b/sal/osl/unx/uunxapi.cxx
+index a406b8e34..cfc02a982 100644
+--- a/sal/osl/unx/uunxapi.cxx
++++ b/sal/osl/unx/uunxapi.cxx
+@@ -544,8 +544,10 @@ std::string UnixErrnoString(int nErrno)
+             return "ENOLCK";
+         case ENOSYS:
+             return "ENOSYS";
++#if ENOTEMPTY != EEXIST // they are the same on AIX
+         case ENOTEMPTY:
+             return "ENOTEMPTY";
++#endif
+         case ELOOP:
+             return "ELOOP";
+         case ENOMSG:
+diff --git a/sal/rtl/math.cxx b/sal/rtl/math.cxx
+index 9198cfe46..80e707365 100644
+--- a/sal/rtl/math.cxx
++++ b/sal/rtl/math.cxx
+@@ -674,13 +674,21 @@ bool SAL_CALL rtl_math_approxEqual(double a, double b) noexcept
+     return true;
+ }
+ 
+-double SAL_CALL rtl_math_expm1(double fValue) noexcept { return expm1(fValue); }
++double SAL_CALL rtl_math_expm1(double fValue) noexcept
++{
++#ifdef AIX
++    if (fValue == -0.0)
++        return fValue; // AIX libm returns 0.0 for -0.0
++#endif
++
++    return expm1(fValue);
++}
+ 
+ double SAL_CALL rtl_math_log1p(double fValue) noexcept
+ {
+-#ifdef __APPLE__
++#if defined __APPLE__ || defined AIX
+     if (fValue == -0.0)
+-        return fValue; // macOS 10.8 libc returns 0.0 for -0.0
++        return fValue; // macOS 10.8 libc and AIX libm return 0.0 for -0.0
+ #endif
+ 
+     return log1p(fValue);
+diff --git a/sal/rtl/strtmpl.hxx b/sal/rtl/strtmpl.hxx
+index 3f4301754..d19e22818 100644
+--- a/sal/rtl/strtmpl.hxx
++++ b/sal/rtl/strtmpl.hxx
+@@ -37,6 +37,7 @@
+ #include <o3tl/safeint.hxx>
+ #include <o3tl/string_view.hxx>
+ #include <osl/diagnose.h>
++#include <sal/alloca.h>
+ #include <sal/log.hxx>
+ #include <rtl/character.hxx>
+ #include <rtl/math.h>
+diff --git a/sal/rtl/ustring.cxx b/sal/rtl/ustring.cxx
+index ad71026a9..c62842ff5 100644
+--- a/sal/rtl/ustring.cxx
++++ b/sal/rtl/ustring.cxx
+@@ -31,6 +31,7 @@
+ #include <osl/interlck.h>
+ #include <osl/mutex.h>
+ #include <rtl/tencinfo.h>
++#include <sal/alloca.h>
+ 
+ #include <sal/log.hxx>
+ 
+diff --git a/solenv/gbuild/ExternalPackage.mk b/solenv/gbuild/ExternalPackage.mk
+index 81363028b..0aa4cad8a 100644
+--- a/solenv/gbuild/ExternalPackage.mk
++++ b/solenv/gbuild/ExternalPackage.mk
+@@ -108,6 +108,27 @@ $(call gb_Package_add_symbolic_link,$(1),$(2),$(3))
+ 
+ endef
+ 
++define gb_ExternalPackage__add_generated_file
++$(call gb_ExternalPackage_mark_generated_file,$(1),$(3))
++$(call gb_Package_add_file,$(1),$(2),$(3))
++
++endef
++
++ifeq ($(OS),AIX)
++# On AIX libtool and Meson put the shared object as a member into libfoo.a instead of making
++# libfoo.so.1.2.3. With "-release lo" libtool makes libfoo-lo.a, but -lfoo finds the link libfoo.a,
++# so that is the name that the loader looks for.
++gb_ExternalPackage__is_archived_library = $(and $(or $(findstring /.libs/lib,/$(1)),$(filter builddir/%,$(1))),$(findstring .so,$(notdir $(1))))
++gb_ExternalPackage__strip_so = $(firstword $(subst .so, ,$(1)))
++# call gb_ExternalPackage__get_library_file,file
++gb_ExternalPackage__get_library_file = $(if $(call gb_ExternalPackage__is_archived_library,$(1)),$(call gb_ExternalPackage__strip_so,$(1)).a,$(1))
++# call gb_ExternalPackage__get_library_name,file,destination
++gb_ExternalPackage__get_library_name = $(if $(call gb_ExternalPackage__is_archived_library,$(1)),$(if $(filter builddir/%,$(1)),$(call gb_ExternalPackage__strip_so,$(2)),$(patsubst %-lo,%,$(call gb_ExternalPackage__strip_so,$(2)))).a,$(2))
++else
++gb_ExternalPackage__get_library_file = $(1)
++gb_ExternalPackage__get_library_name = $(2)
++endif
++
+ # Add a file
+ #
+ # See gb_Package_add_file for details.
+@@ -115,8 +136,7 @@ endef
+ # gb_ExternalPackage_add_file package dest src
+ define gb_ExternalPackage_add_file
+ $(if $(4),$(call gb_Output_error,gb_ExternalPackage_add_file: $(1) 4: $(4)))
+-$(call gb_ExternalPackage_mark_generated_file,$(1),$(3))
+-$(call gb_Package_add_file,$(1),$(2),$(3))
++$(call gb_ExternalPackage__add_generated_file,$(1),$(call gb_ExternalPackage__get_library_name,$(3),$(2)),$(call gb_ExternalPackage__get_library_file,$(3)))
+ 
+ endef
+ 
+diff --git a/solenv/gbuild/platform/aix.mk b/solenv/gbuild/platform/aix.mk
+index 4efcb2c8f..5f2bdc995 100644
+--- a/solenv/gbuild/platform/aix.mk
++++ b/solenv/gbuild/platform/aix.mk
+@@ -25,7 +25,11 @@ gb_LINKERSTRIPDEBUGFLAGS :=
+ gb_LinkTarget_LDFLAGS := \
+ 	-Wl,-bbigtoc \
+ 	-Wl,-bnoipath \
+-	-Wl,-blibpath:$(INSTROOT)/program:$(if $(AIX_EXTRA_LIBPATH),$(AIX_EXTRA_LIBPATH):)/usr/lib:/lib \
++
++# The libraries and tests in the workdir also need the other libraries there (elsewhere they have
++# the rpath $ORIGIN/../Library)
++# call gb_LinkTarget__get_libpath,target
++gb_LinkTarget__get_libpath = -Wl,-blibpath:$(INSTROOT)/program:$(if $(filter $(WORKDIR)/%,$(1)),$(WORKDIR)/LinkTarget/Library:)$(if $(AIX_EXTRA_LIBPATH),$(AIX_EXTRA_LIBPATH):)/usr/lib:/lib
+ 
+ gb_Library_TARGETTYPEFLAGS := -shared
+ 
+@@ -40,6 +44,7 @@ $(call gb_Helper_abbreviate_dirs,\
+ 	$(if $(call gb_LinkTarget__NeedsCxxLinker),$(or $(T_CXX),$(gb_CXX)) $(gb_CXX_LINKFLAGS),$(or $(T_CC),$(gb_CC))) \
+ 		$(if $(filter Library CppunitTest,$(TARGETTYPE)),$(gb_Library_TARGETTYPEFLAGS)) \
+ 		$(T_LDFLAGS) \
++		$(call gb_LinkTarget__get_libpath,$(1)) \
+ 		$(foreach object,$(COBJECTS),$(call gb_CObject_get_target,$(object))) \
+ 		$(foreach object,$(CXXOBJECTS),$(call gb_CxxObject_get_target,$(object))) \
+ 		$(foreach object,$(ASMOBJECTS),$(call gb_AsmObject_get_target,$(object))) \
+diff --git a/soltools/Executable_cpp.mk b/soltools/Executable_cpp.mk
+index e1f2d90d2..4f31d877e 100644
+--- a/soltools/Executable_cpp.mk
++++ b/soltools/Executable_cpp.mk
+@@ -21,7 +21,7 @@ $(eval $(call gb_Executable_add_cobjects,cpp,\
+     soltools/cpp/_unix \
+ ))
+ 
+-ifneq ($(filter MACOSX WNT,$(OS)),)
++ifneq ($(filter MACOSX WNT AIX,$(OS)),)
+ $(eval $(call gb_Executable_add_cobjects,cpp,\
+     soltools/cpp/_getopt \
+ ))
+diff --git a/soltools/cpp/_getopt.c b/soltools/cpp/_getopt.c
+index b41147c3e..b018cc5a8 100644
+--- a/soltools/cpp/_getopt.c
++++ b/soltools/cpp/_getopt.c
+@@ -25,9 +25,15 @@
+ #define EPR                 fprintf(stderr,
+ #define ERR(str, chr)       if(opterr) { EPR "%s%c\n", str, chr); }
+ 
++#ifdef AIX /* declared in stdio.h */
++int opterr = 1;
++int optind = 1;
++int optopt;
++#else
+ static int opterr = 1;
+ int optind = 1;
+ static int optopt;
++#endif
+ char *optarg;
+ 
+ int
+diff --git a/soltools/cpp/_unix.c b/soltools/cpp/_unix.c
+index d82a24c6c..92b75f4a9 100644
+--- a/soltools/cpp/_unix.c
++++ b/soltools/cpp/_unix.c
+@@ -31,7 +31,7 @@
+ 
+ #include "cpp.h"
+ 
+-#if defined(MACOSX) || defined(_WIN32)
++#if defined(MACOSX) || defined(_WIN32) || defined(AIX)
+ #include "_getopt.h"
+ #else
+ #include <getopt.h>
+@@ -54,7 +54,7 @@ void
+     Tokenrow tr;
+ 
+     setup_kwtab();
+-#if defined(MACOSX) || defined(_WIN32)
++#if defined(MACOSX) || defined(_WIN32) || defined(AIX)
+     while ((c = stgetopt(argc, argv, "NOPV:I:D:U:F:A:X:u:l:+")) != -1)
+ #else
+     while ((c = getopt(argc, argv, "NOPV:I:D:U:F:A:X:u:l:+")) != -1)
+diff --git a/svx/Library_svx.mk b/svx/Library_svx.mk
+index 592488a1f..090e8f5f8 100644
+--- a/svx/Library_svx.mk
++++ b/svx/Library_svx.mk
+@@ -53,8 +53,8 @@ $(eval $(call gb_Library_use_libraries,svx,\
+     cppu \
+     $(call gb_Helper_optional,BREAKPAD, \
+ 		crashreport) \
+-    $(call gb_Helper_optional,DBCONNECTIVITY, \
+-        dbtools) \
++    $(if $(filter AIX,$(OS)),dbtools,$(call gb_Helper_optional,DBCONNECTIVITY, \
++        dbtools)) \
+     docmodel \
+     drawinglayercore \
+     drawinglayer \
+diff --git a/svx/Library_svxcore.mk b/svx/Library_svxcore.mk
+index 22d5e9b56..8af370542 100644
+--- a/svx/Library_svxcore.mk
++++ b/svx/Library_svxcore.mk
+@@ -60,8 +60,8 @@ $(eval $(call gb_Library_use_libraries,svxcore,\
+     comphelper \
+     cppuhelper \
+     cppu \
+-    $(call gb_Helper_optional,DBCONNECTIVITY, \
+-        dbtools) \
++    $(if $(filter AIX,$(OS)),dbtools,$(call gb_Helper_optional,DBCONNECTIVITY, \
++        dbtools)) \
+     docmodel \
+     drawinglayercore \
+     drawinglayer \
+diff --git a/sw/Library_sw.mk b/sw/Library_sw.mk
+index eb53c7c75..6017acb21 100644
+--- a/sw/Library_sw.mk
++++ b/sw/Library_sw.mk
+@@ -60,8 +60,8 @@ $(eval $(call gb_Library_use_libraries,sw,\
+     comphelper \
+     cppu \
+     cppuhelper \
+-    $(call gb_Helper_optional,DBCONNECTIVITY, \
+-        dbtools) \
++    $(if $(filter AIX,$(OS)),dbtools,$(call gb_Helper_optional,DBCONNECTIVITY, \
++        dbtools)) \
+     docmodel \
+     drawinglayercore \
+     drawinglayer \
+diff --git a/sw/Library_swui.mk b/sw/Library_swui.mk
+index ce5ba5b1b..593d0779f 100644
+--- a/sw/Library_swui.mk
++++ b/sw/Library_swui.mk
+@@ -57,8 +57,8 @@ $(eval $(call gb_Library_use_libraries,swui,\
+     comphelper \
+     cppu \
+     cppuhelper \
+-    $(call gb_Helper_optional,DBCONNECTIVITY, \
+-        dbtools) \
++    $(if $(filter AIX,$(OS)),dbtools,$(call gb_Helper_optional,DBCONNECTIVITY, \
++        dbtools)) \
+     editeng \
+     i18nlangtag \
+     i18nutil \
+diff --git a/sw/source/filter/ww8/ww8struc.hxx b/sw/source/filter/ww8/ww8struc.hxx
+index a1a22d7a0..7fcf5d4f5 100644
+--- a/sw/source/filter/ww8/ww8struc.hxx
++++ b/sw/source/filter/ww8/ww8struc.hxx
+@@ -32,7 +32,7 @@
+ 
+ #include <vector>
+ 
+-#ifdef _WIN32
++#if defined _WIN32 || defined AIX
+ #   pragma pack(push, 2)
+ #endif
+ 
+@@ -996,7 +996,7 @@ struct WW8_WKB
+     SVBT16 reserved5;
+ };
+ 
+-#ifdef _WIN32
++#if defined _WIN32 || defined AIX
+ #   pragma pack(pop)
+ #endif
+ 
+diff --git a/tools/source/inet/hostfilter.cxx b/tools/source/inet/hostfilter.cxx
+index 9458d44f2..2dac602c1 100644
+--- a/tools/source/inet/hostfilter.cxx
++++ b/tools/source/inet/hostfilter.cxx
+@@ -27,6 +27,7 @@
+ #else
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
++#include <sys/socket.h>
+ #endif
+ 
+ namespace
+diff --git a/tools/source/stream/strmunx.cxx b/tools/source/stream/strmunx.cxx
+index 8fc233e55..67ce7298d 100644
+--- a/tools/source/stream/strmunx.cxx
++++ b/tools/source/stream/strmunx.cxx
+@@ -102,7 +102,7 @@ static ErrCode GetSvError( int nErrno )
+ #if defined(NETBSD) || \
+     defined(FREEBSD) || defined(MACOSX) || defined(OPENBSD) || \
+     defined(__FreeBSD_kernel__) || defined(DRAGONFLY) || \
+-    defined(IOS) || defined(HAIKU)
++    defined(IOS) || defined(HAIKU) || defined(AIX)
+         { EDEADLK,      SVSTREAM_LOCKING_VIOLATION },
+ #else
+         { EDEADLOCK,    SVSTREAM_LOCKING_VIOLATION },
+diff --git a/unotools/source/i18n/resmgr.cxx b/unotools/source/i18n/resmgr.cxx
+index d1767540c..d450bc788 100644
+--- a/unotools/source/i18n/resmgr.cxx
++++ b/unotools/source/i18n/resmgr.cxx
+@@ -36,7 +36,7 @@
+ 
+ #include <string.h>
+ #include <stdio.h>
+-#if defined UNX && !defined MACOSX && !defined IOS && !defined ANDROID && !defined __EMSCRIPTEN__
++#if defined UNX && !defined MACOSX && !defined IOS && !defined ANDROID && !defined __EMSCRIPTEN__ && !defined AIX
+ #   include <libintl.h>
+ #endif
+ 
+@@ -142,7 +142,7 @@ namespace Translate
+         OString sPath(OUStringToOString(path, eEncoding));
+ #endif
+         gen.add_messages_path(std::string(sPath));
+-#if defined UNX && !defined MACOSX && !defined IOS && !defined ANDROID && !defined __EMSCRIPTEN__
++#if defined UNX && !defined MACOSX && !defined IOS && !defined ANDROID && !defined __EMSCRIPTEN__ && !defined AIX
+         // allow gettext to find these .mo files e.g. so gtk dialogs can use them
+         bindtextdomain(aPrefixName.data(), sPath.getStr());
+         // tdf#131069 gtk, and anything sane, always wants utf-8 strings as output
+diff --git a/uui/Library_uui.mk b/uui/Library_uui.mk
+index 0e82e131b..d4abe7429 100644
+--- a/uui/Library_uui.mk
++++ b/uui/Library_uui.mk
+@@ -17,7 +17,9 @@ $(eval $(call gb_Library_set_include,uui,\
+ $(eval $(call gb_Library_set_componentfile,uui,uui/util/uui,services))
+ 
+ $(eval $(call gb_Library_use_external,uui,boost_headers))
+-$(eval $(call gb_Library_use_external,uui,curl))
++$(eval $(call gb_Library_use_externals,uui,\
++	$(if $(ENABLE_CURL),curl) \
++))
+ 
+ $(eval $(call gb_Library_use_custom_headers,uui,\
+     officecfg/registry \
+diff --git a/vcl/source/helper/strhelper.cxx b/vcl/source/helper/strhelper.cxx
+index 30c5bc0cf..70994b6eb 100644
+--- a/vcl/source/helper/strhelper.cxx
++++ b/vcl/source/helper/strhelper.cxx
+@@ -19,6 +19,8 @@
+ 
+ #include <strhelper.hxx>
+ 
++#include <sal/alloca.h>
++
+ namespace  {
+ 
+ bool isSpace( sal_Unicode cChar )
+diff --git a/xmlsecurity/Library_xmlsecurity.mk b/xmlsecurity/Library_xmlsecurity.mk
+index 8507b4bab..bdb50dcfb 100644
+--- a/xmlsecurity/Library_xmlsecurity.mk
++++ b/xmlsecurity/Library_xmlsecurity.mk
+@@ -44,9 +44,15 @@ $(eval $(call gb_Library_use_libraries,xmlsecurity,\
+ 	vcl \
+ 	xo \
+ 	i18nlangtag \
+-	xsec_xmlsec \
++	$(if $(ENABLE_NSS)$(ENABLE_OPENSSL),xsec_xmlsec) \
+ ))
+ 
++# Without NSS the signature code has undefined symbols, which the AIX linker does not allow.
++ifeq ($(OS)-$(ENABLE_NSS),AIX-)
++$(eval $(call gb_Library_add_exception_objects,xmlsecurity,\
++	xmlsecurity/source/component/certificatecontainer \
++))
++else
+ $(eval $(call gb_Library_add_exception_objects,xmlsecurity,\
+ 	xmlsecurity/source/component/certificatecontainer \
+ 	xmlsecurity/source/dialogs/certificatechooser \
+@@ -72,6 +78,7 @@ $(eval $(call gb_Library_add_exception_objects,xmlsecurity,\
+ 	xmlsecurity/source/helper/xsecparser \
+ 	xmlsecurity/source/helper/xsecsign \
+ ))
++endif
+ 
+ ifneq (,$(or $(ENABLE_NSS),$(filter WNT,$(OS))))
+ $(eval $(call gb_Library_add_exception_objects,xmlsecurity,\

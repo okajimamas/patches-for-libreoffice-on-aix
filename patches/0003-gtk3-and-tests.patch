@@ -1,0 +1,174 @@
+diff --git a/configure.ac b/configure.ac
+index 8f6c5061b..ffdb92b7f 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -14896,6 +14896,10 @@ if test "$USING_X11" = TRUE; then
+         # we have only the dynamic version
+         USE_XINERAMA=TRUE
+         XINERAMA_LINK=dynamic
++    elif test "$_os" = AIX -a -e "$XINERAMALIB/libXinerama.a"; then
++        # on AIX the archive holds the shared object
++        USE_XINERAMA=TRUE
++        XINERAMA_LINK=dynamic
+     elif test -e "$XINERAMALIB/libXinerama.a"; then
+         # static version
+         if echo $host_cpu | $GREP -E 'i[[3456]]86' 2>/dev/null >/dev/null; then
+diff --git a/desktop/Executable_oosplash.mk b/desktop/Executable_oosplash.mk
+index 2808e0113..267f8625c 100644
+--- a/desktop/Executable_oosplash.mk
++++ b/desktop/Executable_oosplash.mk
+@@ -47,7 +47,7 @@ $(eval $(call gb_Executable_use_externals,oosplash,\
+ 
+ endif
+ 
+-ifeq ($(OS),LINUX)
++ifneq ($(filter AIX LINUX,$(OS)),)
+ $(eval $(call gb_Executable_add_libs,oosplash,\
+     -lm \
+ ))
+diff --git a/solenv/gbuild/CppunitTest.mk b/solenv/gbuild/CppunitTest.mk
+index 594e618a9..9254f9a77 100644
+--- a/solenv/gbuild/CppunitTest.mk
++++ b/solenv/gbuild/CppunitTest.mk
+@@ -363,7 +363,9 @@ $(filter-out \
+ 	    sw/util/vbaswobj \
+ 	    scripting/source/basprov/basprov \
+ 	    scripting/util/scriptframe) \
++	$(if $(ENABLE_NSS)$(ENABLE_OPENSSL),,xmlsecurity/util/xsec_xmlsec) \
+ 	$(if $(filter DBCONNECTIVITY,$(BUILD_TYPE)),, \
++	    connectivity/source/manager/sdbc2 \
+ 	    dbaccess/util/dba \
+ 		forms/util/frm),$(1))
+ endef
+diff --git a/solenv/gbuild/platform/aix.mk b/solenv/gbuild/platform/aix.mk
+index 5f2bdc995..a1b8213ee 100644
+--- a/solenv/gbuild/platform/aix.mk
++++ b/solenv/gbuild/platform/aix.mk
+@@ -26,6 +26,14 @@ gb_LinkTarget_LDFLAGS := \
+ 	-Wl,-bbigtoc \
+ 	-Wl,-bnoipath \
+ 
++# AIX_X11_PREFIX (from the environment): X11 libraries to use in place of the older ones of AIX,
++# which would otherwise be found in the default directories. They must be those that GTK uses.
++ifneq ($(AIX_X11_PREFIX),)
++gb_LinkTarget_CFLAGS += -isystem $(AIX_X11_PREFIX)/include
++gb_LinkTarget_CXXFLAGS += -isystem $(AIX_X11_PREFIX)/include
++gb_LinkTarget_LDFLAGS += -L$(AIX_X11_PREFIX)/lib
++endif
++
+ # The libraries and tests in the workdir also need the other libraries there (elsewhere they have
+ # the rpath $ORIGIN/../Library)
+ # call gb_LinkTarget__get_libpath,target
+diff --git a/unotools/Library_utl.mk b/unotools/Library_utl.mk
+index 9764cdc69..ba929c269 100644
+--- a/unotools/Library_utl.mk
++++ b/unotools/Library_utl.mk
+@@ -11,6 +11,17 @@
+ # utl is the name of the library as it is found in Repository.mk
+ $(eval $(call gb_Library_Library,utl))
+ 
++# AIX has gettext in a library of its own. Only the GTK dialogs need it here.
++ifeq ($(OS)-$(ENABLE_GTK3),AIX-TRUE)
++$(eval $(call gb_Library_add_defs,utl,\
++	-DAIX_USE_LIBINTL \
++	-idirafter /opt/freeware/include \
++))
++$(eval $(call gb_Library_add_libs,utl,\
++	-L/opt/freeware/lib -lintl \
++))
++endif
++
+ $(eval $(call gb_Library_use_externals,utl,\
+ 	boost_headers \
+ 	boost_locale \
+diff --git a/unotools/source/i18n/resmgr.cxx b/unotools/source/i18n/resmgr.cxx
+index d450bc788..065f9260c 100644
+--- a/unotools/source/i18n/resmgr.cxx
++++ b/unotools/source/i18n/resmgr.cxx
+@@ -36,7 +36,7 @@
+ 
+ #include <string.h>
+ #include <stdio.h>
+-#if defined UNX && !defined MACOSX && !defined IOS && !defined ANDROID && !defined __EMSCRIPTEN__ && !defined AIX
++#if defined UNX && !defined MACOSX && !defined IOS && !defined ANDROID && !defined __EMSCRIPTEN__ && (!defined AIX || defined AIX_USE_LIBINTL)
+ #   include <libintl.h>
+ #endif
+ 
+@@ -142,7 +142,7 @@ namespace Translate
+         OString sPath(OUStringToOString(path, eEncoding));
+ #endif
+         gen.add_messages_path(std::string(sPath));
+-#if defined UNX && !defined MACOSX && !defined IOS && !defined ANDROID && !defined __EMSCRIPTEN__ && !defined AIX
++#if defined UNX && !defined MACOSX && !defined IOS && !defined ANDROID && !defined __EMSCRIPTEN__ && (!defined AIX || defined AIX_USE_LIBINTL)
+         // allow gettext to find these .mo files e.g. so gtk dialogs can use them
+         bindtextdomain(aPrefixName.data(), sPath.getStr());
+         // tdf#131069 gtk, and anything sane, always wants utf-8 strings as output
+diff --git a/vcl/Library_vcl.mk b/vcl/Library_vcl.mk
+index 17cf238fb..97fcb7c28 100644
+--- a/vcl/Library_vcl.mk
++++ b/vcl/Library_vcl.mk
+@@ -726,7 +726,7 @@ $(eval $(call gb_Library_add_exception_objects,vcl,\
+         vcl/skia/zone \
+         vcl/skia/gdiimpl \
+     ) \
+-    $(if $(filter LINUX SOLARIS %BSD,$(OS)), \
++    $(if $(filter AIX LINUX SOLARIS %BSD,$(OS)), \
+ 	vcl/unx/generic/window/sessioninhibitor \
+     ) \
+ ))
+diff --git a/vcl/unx/generic/app/i18n_cb.cxx b/vcl/unx/generic/app/i18n_cb.cxx
+index d4efcf34f..c2cb8bd87 100644
+--- a/vcl/unx/generic/app/i18n_cb.cxx
++++ b/vcl/unx/generic/app/i18n_cb.cxx
+@@ -17,6 +17,9 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#ifdef AIX
++#include <sal/alloca.h>
++#endif
+ #include <stdio.h>
+ #include <string.h>
+ 
+diff --git a/vcl/unx/generic/app/wmadaptor.cxx b/vcl/unx/generic/app/wmadaptor.cxx
+index 88238c69c..0ab30fefc 100644
+--- a/vcl/unx/generic/app/wmadaptor.cxx
++++ b/vcl/unx/generic/app/wmadaptor.cxx
+@@ -17,6 +17,9 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#ifdef AIX
++#include <sal/alloca.h>
++#endif
+ #include <string.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+diff --git a/vcl/unx/generic/dtrans/X11_selection.cxx b/vcl/unx/generic/dtrans/X11_selection.cxx
+index f4deb1f45..d4e37c977 100644
+--- a/vcl/unx/generic/dtrans/X11_selection.cxx
++++ b/vcl/unx/generic/dtrans/X11_selection.cxx
+@@ -18,6 +18,9 @@
+  */
+ 
+ #include <sal/config.h>
++#ifdef AIX
++#include <sal/alloca.h>
++#endif
+ #include <sal/log.hxx>
+ 
+ #include <cstdlib>
+diff --git a/vcl/unx/generic/window/salframe.cxx b/vcl/unx/generic/window/salframe.cxx
+index 793da9a47..43a230043 100644
+--- a/vcl/unx/generic/window/salframe.cxx
++++ b/vcl/unx/generic/window/salframe.cxx
+@@ -17,6 +17,9 @@
+  *   the License at http://www.apache.org/licenses/LICENSE-2.0 .
+  */
+ 
++#ifdef AIX
++#include <sal/alloca.h>
++#endif
+ #include <string.h>
+ #include <string_view>
+ #include <stdio.h>

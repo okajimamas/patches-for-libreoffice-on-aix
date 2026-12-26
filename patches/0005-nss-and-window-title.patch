@@ -1,0 +1,475 @@
+diff --git a/RepositoryExternal.mk b/RepositoryExternal.mk
+index f21a13d50..a243a8cab 100644
+--- a/RepositoryExternal.mk
++++ b/RepositoryExternal.mk
+@@ -3672,6 +3672,8 @@ endef
+ 
+ else # !SYSTEM_NSS
+ 
++# The AIX linker searches -lfoo only as libfoo.a, so the libraries are given by path there.
++
+ $(eval $(call gb_Helper_register_packages_for_install,ooo, \
+ 	nss \
+ ))
+@@ -3690,6 +3692,12 @@ $(call gb_LinkTarget_add_libs,$(1),\
+ 	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/nss3.lib \
+ 	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/smime3.lib \
+ )
++else ifeq ($(OS),AIX)
++$(call gb_LinkTarget_add_libs,$(1),\
++	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/libnspr4.so \
++	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/libnss3.so \
++	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/libsmime3.so \
++)
+ else
+ $(call gb_LinkTarget_add_libs,$(1),\
+ 	-L$(gb_UnpackedTarball_workdir)/nss/dist/out/lib \
+@@ -3707,6 +3715,10 @@ ifeq ($(COM),MSC)
+ $(call gb_LinkTarget_add_libs,$(1),\
+ 	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/plc4.lib \
+ )
++else ifeq ($(OS),AIX)
++$(call gb_LinkTarget_add_libs,$(1),\
++	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/libplc4.so \
++)
+ else
+ $(call gb_LinkTarget_add_libs,$(1),\
+     -L$(gb_UnpackedTarball_workdir)/nss/dist/out/lib -lplc4 \
+@@ -3721,6 +3733,10 @@ ifeq ($(COM),MSC)
+ $(call gb_LinkTarget_add_libs,$(1),\
+ 	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/ssl3.lib \
+ )
++else ifeq ($(OS),AIX)
++$(call gb_LinkTarget_add_libs,$(1),\
++	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/libssl3.so \
++)
+ else
+ $(call gb_LinkTarget_add_libs,$(1),\
+ 	-L$(gb_UnpackedTarball_workdir)/nss/dist/out/lib -lssl3 \
+@@ -3741,6 +3757,10 @@ ifeq ($(COM),MSC)
+ $(call gb_LinkTarget_add_libs,$(1),\
+ 	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/nssutil3.lib \
+ )
++else ifeq ($(OS),AIX)
++$(call gb_LinkTarget_add_libs,$(1),\
++	$(gb_UnpackedTarball_workdir)/nss/dist/out/lib/libnssutil3.so \
++)
+ else
+ $(call gb_LinkTarget_add_libs,$(1),\
+ 	-L$(gb_UnpackedTarball_workdir)/nss/dist/out/lib \
+diff --git a/external/nss/ExternalProject_nss.mk b/external/nss/ExternalProject_nss.mk
+index cd198051c..c8d10df87 100644
+--- a/external/nss/ExternalProject_nss.mk
++++ b/external/nss/ExternalProject_nss.mk
+@@ -61,8 +61,9 @@ $(call gb_ExternalProject_get_state_target,nss,build): \
+ 		$(if $(filter MACOSX,$(OS)),\
+ 			MACOS_SDK_DIR=$(MACOSX_SDK_PATH) \
+ 			NSS_USE_SYSTEM_SQLITE=1) \
+-		$(if $(filter LINUX,$(OS)),$(if $(ENABLE_DBGUTIL),,BUILD_OPT=1)) \
+-		$(if $(filter SOLARIS,$(OS)),NS_USE_GCC=1) \
++		$(if $(filter LINUX AIX,$(OS)),$(if $(ENABLE_DBGUTIL),,BUILD_OPT=1)) \
++		$(if $(filter SOLARIS AIX,$(OS)),NS_USE_GCC=1) \
++		$(if $(filter AIX,$(OS)),AIX_LIBPATH=$(INSTROOT)/program:$(gb_UnpackedTarball_workdir)/nss/dist/out/lib:/usr/lib:/lib) \
+ 		$(if $(filter ARM,$(CPUNAME)),NSS_DISABLE_ARM32_NEON=1) \
+ 		NSPR_CONFIGURE_OPTS="$(gb_CONFIGURE_PLATFORMS)" \
+ 		$(if $(CROSS_COMPILING),CROSS_COMPILE=1) \
+diff --git a/external/nss/UnpackedTarball_nss.mk b/external/nss/UnpackedTarball_nss.mk
+index 645d720b2..12207aebf 100644
+--- a/external/nss/UnpackedTarball_nss.mk
++++ b/external/nss/UnpackedTarball_nss.mk
+@@ -33,6 +33,8 @@ $(eval $(call gb_UnpackedTarball_add_patches,nss,\
+     $(if $(filter LINUX,$(OS)), \
+         external/nss/nss.disablefsync.patch \
+         external/nss/nss.getrandom.patch) \
++    $(if $(filter AIX,$(OS)), \
++        external/nss/aix.patch.1) \
+     $(if $(filter iOS,$(OS)), \
+         external/nss/nss-ios.patch) \
+     $(if $(filter ANDROID,$(OS)), \
+diff --git a/external/nss/aix.patch.1 b/external/nss/aix.patch.1
+new file mode 100644
+index 000000000..b5feaa734
+--- /dev/null
++++ b/external/nss/aix.patch.1
+@@ -0,0 +1,267 @@
++diff --git a/nspr/configure b/nspr/configure
++index 6985880..76005a2 100755
++--- a/nspr/configure
+++++ b/nspr/configure
++@@ -7149,7 +7149,12 @@ fi
++         AIX_LINK_OPTS='-brtl -bnso -berok'
++         ;;
++     esac
++-    CFLAGS="$CFLAGS -qro -qroconst"
+++    if test -n "$GNU_CC"; then
+++        MKSHLIB='$(CC) $(DSO_LDOPTS) -o $@'
+++        DSO_LDOPTS='-shared -Wl,-brtl -Wl,-bnortllib -Wl,-bnoipath -Wl,-bexpall -Wl,-blibpath:$(or $(AIX_LIBPATH),/usr/lib:/lib)'
+++    else
+++        CFLAGS="$CFLAGS -qro -qroconst"
+++    fi
++     AIX_WRAP='$(DIST)/lib/aixwrap.o'
++     AIX_TMP='./_aix_tmp.o'
++     if test -n "$USE_64"; then
++diff --git a/nspr/configure.in b/nspr/configure.in
++index ebc8b8e..9365d05 100644
++--- a/nspr/configure.in
+++++ b/nspr/configure.in
++@@ -1197,7 +1197,12 @@ case "$target" in
++         AIX_LINK_OPTS='-brtl -bnso -berok'
++         ;;
++     esac
++-    CFLAGS="$CFLAGS -qro -qroconst"
+++    if test -n "$GNU_CC"; then
+++        MKSHLIB='$(CC) $(DSO_LDOPTS) -o $@'
+++        DSO_LDOPTS='-shared -Wl,-brtl -Wl,-bnortllib -Wl,-bnoipath -Wl,-bexpall -Wl,-blibpath:$(or $(AIX_LIBPATH),/usr/lib:/lib)'
+++    else
+++        CFLAGS="$CFLAGS -qro -qroconst"
+++    fi
++     AIX_WRAP='$(DIST)/lib/aixwrap.o'
++     AIX_TMP='./_aix_tmp.o'
++     if test -n "$USE_64"; then
++diff --git a/nspr/pr/include/md/_aix.h b/nspr/pr/include/md/_aix.h
++index 6729796..27f7c37 100644
++--- a/nspr/pr/include/md/_aix.h
+++++ b/nspr/pr/include/md/_aix.h
++@@ -78,6 +78,7 @@ extern PRIntervalTime _MD_AixIntervalPerSec(void);
++ #define _MD_ATOMIC_ADD(ptr, val)   ((PRInt32)fetch_and_add((atomic_p)ptr, val) + val)
++ #define _MD_ATOMIC_DECREMENT(val)   ((PRInt32)fetch_and_add((atomic_p)val, -1) - 1)
++ #define _MD_ATOMIC_SET(val, newval) _AIX_AtomicSet(val, newval)
+++extern PRInt32 _AIX_AtomicSet(PRInt32 *val, PRInt32 newval);
++ #endif /* AIX_HAVE_ATOMIC_OP_H */
++ 
++ #define USE_SETJMP
++@@ -204,6 +205,7 @@ struct _MDCPU {
++ #define _MD_IOQ_LOCK()
++ #define _MD_IOQ_UNLOCK()
++ 
+++extern void _MD_EarlyInit(void);
++ #define _MD_EARLY_INIT              _MD_EarlyInit
++ #define _MD_FINAL_INIT          _PR_UnixInit
++ #define _MD_INIT_RUNNING_CPU(cpu)   _MD_unix_init_running_cpu(cpu)
++diff --git a/nspr/pr/src/Makefile.in b/nspr/pr/src/Makefile.in
++index a9e86f5..bd0c1a9 100644
++--- a/nspr/pr/src/Makefile.in
+++++ b/nspr/pr/src/Makefile.in
++@@ -67,8 +67,12 @@ endif	# sparc
++ endif	# SunOS
++ 
++ ifeq ($(OS_ARCH),AIX)
+++ifdef NS_USE_GCC
+++# _PR_Fini has __attribute__((destructor)).
+++OS_LIBS		= -lpthreads -ldl -lm
+++else
++ DSO_LDOPTS	+= -binitfini::_PR_Fini
++-OS_LIBS		= -lodm -lcfg
+++OS_LIBS		=
++ ifeq ($(CLASSIC_NSPR),1)
++ ifeq ($(OS_RELEASE),4.1)
++ OS_LIBS		+= -lsvld -lc
++@@ -82,6 +86,7 @@ else
++ OS_LIBS		+= -lpthreads -ldl -lC_r -lC -lc_r -lm /usr/lib/libc.a
++ endif
++ endif
+++endif # NS_USE_GCC
++ endif
++ 
++ # On AIX, we override malloc in non-pthread versions.  On AIX 4.2 or
++diff --git a/nspr/pr/src/misc/prrng.c b/nspr/pr/src/misc/prrng.c
++index 3265a47..ed34c3e 100644
++--- a/nspr/pr/src/misc/prrng.c
+++++ b/nspr/pr/src/misc/prrng.c
++@@ -2,6 +2,7 @@
++  * License, v. 2.0. If a copy of the MPL was not distributed with this
++  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++ 
+++#include <string.h>
++ #include "primpl.h"
++ 
++ /*
++diff --git a/nspr/pr/src/misc/prsystem.c b/nspr/pr/src/misc/prsystem.c
++index 4a0b52a..39a8450 100644
++--- a/nspr/pr/src/misc/prsystem.c
+++++ b/nspr/pr/src/misc/prsystem.c
++@@ -34,8 +34,7 @@
++ #endif
++ 
++ #if defined(AIX)
++-#  include <cf.h>
++-#  include <sys/cfgodm.h>
+++#  include <unistd.h>
++ #endif
++ 
++ PR_IMPLEMENT(char) PR_GetDirectorySeparator(void) {
++@@ -287,14 +286,9 @@ PR_IMPLEMENT(PRUint64) PR_GetPhysicalMemorySize(void) {
++ 
++ #elif defined(AIX)
++ 
++-  if (odm_initialize() == 0) {
++-    int how_many;
++-    struct CuAt* obj = getattr("sys0", "realmem", 0, &how_many);
++-    if (obj != NULL) {
++-      bytes = (PRUint64)atoi(obj->value) * 1024;
++-      free(obj);
++-    }
++-    odm_terminate();
+++  long kilobytes = sysconf(_SC_AIX_REALMEM);
+++  if (kilobytes > 0) {
+++    bytes = (PRUint64)kilobytes * 1024;
++   }
++ 
++ #else
++diff --git a/nss/coreconf/AIX.mk b/nss/coreconf/AIX.mk
++index e158a6a..6a82eda 100644
++--- a/nss/coreconf/AIX.mk
+++++ b/nss/coreconf/AIX.mk
++@@ -28,34 +28,51 @@ else
++ 	PTHREADS_USER = 1
++ endif
++ 
+++ifdef NS_USE_GCC
+++DEFAULT_COMPILER = gcc
+++CC		= gcc
+++CCC		= g++
+++else
++ DEFAULT_COMPILER = xlc_r
++ 
++ CC		= xlc_r
++ CCC		= xlC_r
+++endif
++ 
++ CPU_ARCH	= rs6000
++ 
++ RANLIB		= ranlib
++ 
++ OS_CFLAGS	= -DAIX -DSYSV
++-OS_LIBS 	+= -blibpath:/usr/lib:/lib -lc -lm
+++# There is no $ORIGIN: AIX_LIBPATH gives the directories of the libraries at run time.
+++AIX_LIBPATH	?= /usr/lib:/lib
+++ifdef NS_USE_GCC
+++# -bnoipath: record only the names of the libraries, not the paths they were linked by.
+++# -brtl: -lfoo also finds libfoo.so.
+++OS_LIBS 	+= -Wl,-brtl -Wl,-bnortllib -Wl,-bnoipath -Wl,-blibpath:$(AIX_LIBPATH) -lpthreads -lm
+++DSO_LDOPTS	= -shared
+++MKSHLIB 	= $(CC) $(DSO_LDOPTS)
+++AIX_LDFLAG	= -Wl,
+++else
+++OS_LIBS 	+= -blibpath:$(AIX_LIBPATH) -lc -lm
++ 
++ DSO_LDOPTS	= -brtl -bnortllib -bM:SRE -bnoentry
++-MKSHLIB 	= $(LD) $(DSO_LDOPTS) -blibpath:/usr/lib:/lib -lc -lm
+++MKSHLIB 	= $(LD) $(DSO_LDOPTS) -blibpath:$(AIX_LIBPATH) -lc -lm
+++endif
++ 
++ AIX_WRAP	= $(DIST)/lib/aixwrap.o
++ AIX_TMP		= $(OBJDIR)/_aix_tmp.o
++ 
++ ifdef MAPFILE
++-DSO_LDOPTS	+= -bexport:$(MAPFILE)
+++DSO_LDOPTS	+= $(AIX_LDFLAG)-bexport:$(MAPFILE)
++ else
++-DSO_LDOPTS	+= -bexpall
+++DSO_LDOPTS	+= $(AIX_LDFLAG)-bexpall
++ endif
++ 
++ PROCESS_MAP_FILE = grep -v ';+' $< | grep -v ';-' | \
++                 sed -e 's; DATA ;;' -e 's,;;,,' -e 's,;.*,,' > $@
++ 
++-ifdef BUILD_OPT
+++ifeq ($(BUILD_OPT)_$(NS_USE_GCC),1_)
++ 	OPTIMIZER += -qmaxmem=-1
++ endif
++ 
++diff --git a/nss/lib/freebl/libcrux/karamel/krml/internal/builtin.h b/nss/lib/freebl/libcrux/karamel/krml/internal/builtin.h
++index caaacd6..33ebc89 100644
++--- a/nss/lib/freebl/libcrux/karamel/krml/internal/builtin.h
+++++ b/nss/lib/freebl/libcrux/karamel/krml/internal/builtin.h
++@@ -7,7 +7,7 @@
++ /* For alloca, when using KaRaMeL's -falloca */
++ #if (defined(_WIN32) || defined(_WIN64))
++ #include <malloc.h>
++-#elif (defined(sun))
+++#elif (defined(sun)) || defined(_AIX)
++ #include <alloca.h>
++ #endif
++ 
++diff --git a/nss/lib/freebl/libcrux/karamel/krml/lowstar_endianness.h b/nss/lib/freebl/libcrux/karamel/krml/lowstar_endianness.h
++index 5a897cf..8bfa4ca 100644
++--- a/nss/lib/freebl/libcrux/karamel/krml/lowstar_endianness.h
+++++ b/nss/lib/freebl/libcrux/karamel/krml/lowstar_endianness.h
++@@ -107,6 +107,11 @@
++  * https://github.com/rweather/arduinolibs/blob/master/libraries/Crypto/utility/EndianUtil.h
++  * */
++ 
+++#define htobe16(x) (x)
+++#define be16toh(x) (x)
+++#define htole16(x) __builtin_bswap16(x)
+++#define le16toh(x) __builtin_bswap16(x)
+++
++ #define htobe32(x) (x)
++ #define be32toh(x) (x)
++ #define htole32(x)                                                  \
++@@ -122,8 +127,8 @@
++ #define htole64(x)                                       \
++   (__extension__({                                       \
++     uint64_t __temp = (x);                               \
++-    uint32_t __low = htobe32((uint32_t)__temp);          \
++-    uint32_t __high = htobe32((uint32_t)(__temp >> 32)); \
+++    uint32_t __low = htole32((uint32_t)__temp);          \
+++    uint32_t __high = htole32((uint32_t)(__temp >> 32)); \
++     (((uint64_t)__low) << 32) | __high;                  \
++   }))
++ #define le64toh(x) (htole64((x)))
++diff --git a/nss/lib/freebl/verified/karamel/include/krml/internal/builtin.h b/nss/lib/freebl/verified/karamel/include/krml/internal/builtin.h
++index 1521c19..ec4f945 100644
++--- a/nss/lib/freebl/verified/karamel/include/krml/internal/builtin.h
+++++ b/nss/lib/freebl/verified/karamel/include/krml/internal/builtin.h
++@@ -7,7 +7,7 @@
++ /* For alloca, when using KaRaMeL's -falloca */
++ #if (defined(_WIN32) || defined(_WIN64))
++ #  include <malloc.h>
++-#elif (defined(sun))
+++#elif (defined(sun)) || defined(_AIX)
++ #  include <alloca.h>
++ #endif
++ 
++diff --git a/nss/lib/freebl/verified/karamel/include/krml/lowstar_endianness.h b/nss/lib/freebl/verified/karamel/include/krml/lowstar_endianness.h
++index 5f706fa..c8870b5 100644
++--- a/nss/lib/freebl/verified/karamel/include/krml/lowstar_endianness.h
+++++ b/nss/lib/freebl/verified/karamel/include/krml/lowstar_endianness.h
++@@ -103,6 +103,11 @@
++  * https://github.com/rweather/arduinolibs/blob/master/libraries/Crypto/utility/EndianUtil.h
++  * */
++ 
+++#  define htobe16(x) (x)
+++#  define be16toh(x) (x)
+++#  define htole16(x) __builtin_bswap16(x)
+++#  define le16toh(x) __builtin_bswap16(x)
+++
++ #  define htobe32(x) (x)
++ #  define be32toh(x) (x)
++ #  define htole32(x)                                                           \
++@@ -118,8 +123,8 @@
++ #  define htole64(x)                                                           \
++     (__extension__({                                                           \
++       uint64_t __temp = (x);                                                   \
++-      uint32_t __low = htobe32((uint32_t)__temp);                              \
++-      uint32_t __high = htobe32((uint32_t)(__temp >> 32));                     \
+++      uint32_t __low = htole32((uint32_t)__temp);                              \
+++      uint32_t __high = htole32((uint32_t)(__temp >> 32));                     \
++       (((uint64_t)__low) << 32) | __high;                                      \
++     }))
++ #  define le64toh(x) (htole64((x)))
+diff --git a/svl/source/crypto/cryptosign.cxx b/svl/source/crypto/cryptosign.cxx
+index f9e23c54d..3b2061c84 100644
+--- a/svl/source/crypto/cryptosign.cxx
++++ b/svl/source/crypto/cryptosign.cxx
+@@ -15,9 +15,10 @@
+ #include <svl/cryptosign.hxx>
+ #include <svl/sigstruct.hxx>
+ #include <config_crypto.h>
++#include <config_features.h>
+ #include <o3tl/numeric.hxx>
+ 
+-#if USE_CRYPTO_NSS
++#if USE_CRYPTO_NSS && HAVE_FEATURE_CURL
+ #include <systools/curlinit.hxx>
+ #endif
+ 
+@@ -49,7 +50,9 @@
+ #include <cmst.h>
+ 
+ // We use curl for RFC3161 time stamp requests
++#if HAVE_FEATURE_CURL
+ #include <curl/curl.h>
++#endif
+ 
+ #include <com/sun/star/xml/crypto/DigestID.hpp>
+ #include <com/sun/star/xml/crypto/NSSInitializer.hpp>
+@@ -405,6 +408,7 @@ const SEC_ASN1Template recode_message_template[] = {
+       offsetof(cms_recode_message, signedData), recode_signed_data_template, 0 },
+     {0, 0, nullptr, 0}};
+ 
++#if HAVE_FEATURE_CURL
+ size_t AppendToBuffer(char const *ptr, size_t size, size_t nmemb, void *userdata)
+ {
+     OStringBuffer *pBuffer = static_cast<OStringBuffer*>(userdata);
+@@ -412,6 +416,7 @@ size_t AppendToBuffer(char const *ptr, size_t size, size_t nmemb, void *userdata
+ 
+     return size*nmemb;
+ }
++#endif
+ 
+ OUString PKIStatusToString(int n)
+ {
+@@ -1116,6 +1121,11 @@ bool Signing::Sign(OStringBuffer& rCMSHexBuffer)
+ 
+         // Send time stamp request to TSA server, receive response
+ 
++#if !HAVE_FEATURE_CURL
++        SAL_WARN("svl.crypto", "no time stamp: built without curl");
++        SECITEM_FreeItem(timestamp_request, PR_TRUE);
++        return false;
++#else
+         CURL* curl = curl_easy_init();
+         CURLcode rc;
+         struct curl_slist* slist = nullptr;
+@@ -1209,6 +1219,7 @@ bool Signing::Sign(OStringBuffer& rCMSHexBuffer)
+         curl_slist_free_all(slist);
+         curl_easy_cleanup(curl);
+         SECITEM_FreeItem(timestamp_request, PR_TRUE);
++#endif
+ 
+         memset(&response, 0, sizeof(response));
+ 
+diff --git a/vcl/unx/gtk3/gtkframe.cxx b/vcl/unx/gtk3/gtkframe.cxx
+index eceaa3144..ad2c54e5c 100644
+--- a/vcl/unx/gtk3/gtkframe.cxx
++++ b/vcl/unx/gtk3/gtkframe.cxx
+@@ -1889,6 +1889,30 @@ void GtkSalFrame::SetTitle( const OUString& rTitle )
+ #if !GTK_CHECK_VERSION(4,0,0)
+         if (m_pHeaderBar)
+             gtk_header_bar_set_title(m_pHeaderBar, sTitle.getStr());
++#endif
++#if defined(_AIX) && defined(GDK_WINDOWING_X11) && !GTK_CHECK_VERSION(4,0,0)
++        // The Japanese locale is often not installed. In the C locale GTK sets only _NET_WM_NAME
++        // for a title that is not Latin-1, and mwm, which reads WM_NAME, keeps the old title.
++        GdkWindow* pGdkWindow = gtk_widget_get_window(m_pWindow);
++        GdkDisplay* pDisplay = getGdkDisplay();
++        if (pGdkWindow && DLSYM_GDK_IS_X11_DISPLAY(pDisplay))
++        {
++            GdkAtom aType;
++            gint nFormat, nLength;
++            guchar* pText = nullptr;
++            if (gdk_x11_display_utf8_to_compound_text(pDisplay, sTitle.getStr(), &aType, &nFormat,
++                                                      &pText, &nLength))
++                gdk_x11_free_compound_text(pText);
++            else
++            {
++                const OString sLatin1(OUStringToOString(rTitle, RTL_TEXTENCODING_ISO_8859_1,
++                                                        RTL_UNICODETOTEXT_FLAGS_UNDEFINED_QUESTIONMARK
++                                                            | RTL_UNICODETOTEXT_FLAGS_INVALID_QUESTIONMARK));
++                Display* pXDisplay = gdk_x11_display_get_xdisplay(pDisplay);
++                XStoreName(pXDisplay, GDK_WINDOW_XID(pGdkWindow), sLatin1.getStr());
++                XSetIconName(pXDisplay, GDK_WINDOW_XID(pGdkWindow), sLatin1.getStr());
++            }
++        }
+ #endif
+     }
+ }
+diff --git a/vcl/unx/gtk3/gtkinst.cxx b/vcl/unx/gtk3/gtkinst.cxx
+index 00ae4fb41..a78f92e43 100644
+--- a/vcl/unx/gtk3/gtkinst.cxx
++++ b/vcl/unx/gtk3/gtkinst.cxx
+@@ -2067,7 +2067,12 @@ bool DLSYM_GDK_IS_WAYLAND_DISPLAY(GdkDisplay* pDisplay)
+ 
+ bool DLSYM_GDK_IS_X11_DISPLAY(GdkDisplay* pDisplay)
+ {
++#ifdef _AIX
++    // dlsym() fails for a null handle on AIX, where RTLD_DEFAULT has another value
++    static auto get_type = reinterpret_cast<GType (*) (void)>(dlsym(RTLD_DEFAULT, "gdk_x11_display_get_type"));
++#else
+     static auto get_type = reinterpret_cast<GType (*) (void)>(dlsym(nullptr, "gdk_x11_display_get_type"));
++#endif
+     if (!get_type)
+         return false;
+     static bool bResult = G_TYPE_CHECK_INSTANCE_TYPE(pDisplay, get_type());

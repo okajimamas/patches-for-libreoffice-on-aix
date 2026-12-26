@@ -1,0 +1,298 @@
+diff --git a/vcl/source/bitmap/BitmapBasicMorphologyFilter.cxx b/vcl/source/bitmap/BitmapBasicMorphologyFilter.cxx
+index 7da9e9cf3..50bd397c3 100644
+--- a/vcl/source/bitmap/BitmapBasicMorphologyFilter.cxx
++++ b/vcl/source/bitmap/BitmapBasicMorphologyFilter.cxx
+@@ -345,6 +345,8 @@ Bitmap BitmapBasicMorphologyFilter::execute(Bitmap const& rBitmap) const
+         case ScanlineFormat::N24BitTcBgr:
+             runFilter<24>(bitmapCopy, m_eOp, m_nRadius, m_bUseValueOutside, m_nValueOutside);
+             break;
++        case ScanlineFormat::N32BitTcArgb:
++        case ScanlineFormat::N32BitTcXrgb:
+         case ScanlineFormat::N32BitTcBgra:
+         case ScanlineFormat::N32BitTcBgrx:
+             runFilter<32>(bitmapCopy, m_eOp, m_nRadius, m_bUseValueOutside, m_nValueOutside);
+diff --git a/vcl/source/bitmap/BitmapFilterStackBlur.cxx b/vcl/source/bitmap/BitmapFilterStackBlur.cxx
+index 427bc47b3..961ea91c2 100644
+--- a/vcl/source/bitmap/BitmapFilterStackBlur.cxx
++++ b/vcl/source/bitmap/BitmapFilterStackBlur.cxx
+@@ -53,6 +53,7 @@ struct BlurSharedData
+     BitmapWriteAccess* mpWriteAccess;
+     sal_Int32 mnRadius;
+     sal_Int32 mnComponentWidth;
++    sal_Int32 mnFirstComponent;
+     sal_Int32 mnDiv;
+     sal_Int32 mnColorChannels;
+ 
+@@ -62,6 +63,12 @@ struct BlurSharedData
+         , mpWriteAccess(pWriteAccess)
+         , mnRadius(aRadius)
+         , mnComponentWidth(nComponentWidth)
++        // these formats have alpha, or an unused byte, in front of the color channels
++        , mnFirstComponent(pReadAccess->GetScanlineFormat() == ScanlineFormat::N32BitTcArgb
++                                   || pReadAccess->GetScanlineFormat()
++                                          == ScanlineFormat::N32BitTcXrgb
++                               ? 1
++                               : 0)
+         , mnDiv(aRadius + aRadius + 1)
+         , mnColorChannels(nColorChannels)
+     {
+@@ -70,17 +77,17 @@ struct BlurSharedData
+     template <bool Horizontal> Scanline readPixel(sal_Int32 nOuter, sal_Int32 nInner) const
+     {
+         if constexpr (Horizontal)
+-            return mpReadAccess->GetScanline(nOuter) + mnComponentWidth * nInner;
++            return mpReadAccess->GetScanline(nOuter) + mnComponentWidth * nInner + mnFirstComponent;
+         else
+-            return mpReadAccess->GetScanline(nInner) + mnComponentWidth * nOuter;
++            return mpReadAccess->GetScanline(nInner) + mnComponentWidth * nOuter + mnFirstComponent;
+     }
+ 
+     template <bool Horizontal> Scanline writePixel(sal_Int32 nOuter, sal_Int32 nInner) const
+     {
+         if constexpr (Horizontal)
+-            return mpWriteAccess->GetScanline(nOuter) + mnComponentWidth * nInner;
++            return mpWriteAccess->GetScanline(nOuter) + mnComponentWidth * nInner + mnFirstComponent;
+         else
+-            return mpWriteAccess->GetScanline(nInner) + mnComponentWidth * nOuter;
++            return mpWriteAccess->GetScanline(nInner) + mnComponentWidth * nOuter + mnFirstComponent;
+     }
+ };
+ 
+@@ -533,10 +540,14 @@ Bitmap BitmapFilterStackBlur::execute(Bitmap const& rBitmap) const
+ 
+     if (nScanlineFormat == ScanlineFormat::N24BitTcRgb
+         || nScanlineFormat == ScanlineFormat::N24BitTcBgr
++        || nScanlineFormat == ScanlineFormat::N32BitTcArgb
++        || nScanlineFormat == ScanlineFormat::N32BitTcXrgb
+         || nScanlineFormat == ScanlineFormat::N32BitTcBgra
+         || nScanlineFormat == ScanlineFormat::N32BitTcBgrx)
+     {
+-        int nComponentWidth = (nScanlineFormat == ScanlineFormat::N32BitTcBgra
++        int nComponentWidth = (nScanlineFormat == ScanlineFormat::N32BitTcArgb
++                               || nScanlineFormat == ScanlineFormat::N32BitTcXrgb
++                               || nScanlineFormat == ScanlineFormat::N32BitTcBgra
+                                || nScanlineFormat == ScanlineFormat::N32BitTcBgrx)
+                                   ? 4
+                                   : 3;
+diff --git a/vcl/source/bitmap/BitmapTools.cxx b/vcl/source/bitmap/BitmapTools.cxx
+index 5e5440679..3341aeb63 100644
+--- a/vcl/source/bitmap/BitmapTools.cxx
++++ b/vcl/source/bitmap/BitmapTools.cxx
+@@ -342,17 +342,11 @@ Bitmap CreateFromCairoSurface(Size aSize, cairo_surface_t * pSurface)
+         sal_uInt32 *pPix = reinterpret_cast<sal_uInt32 *>(pSrc + nStride * y);
+         for( tools::Long x = 0; x < aSize.Width(); x++ )
+         {
+-#if defined OSL_BIGENDIAN
+-            sal_uInt8 nB = (*pPix >> 24);
+-            sal_uInt8 nG = (*pPix >> 16) & 0xff;
+-            sal_uInt8 nR = (*pPix >> 8) & 0xff;
+-            sal_uInt8 nAlpha = *pPix & 0xff;
+-#else
++            // CAIRO_FORMAT_ARGB32 is a native-endian 32-bit value with alpha in the upper 8 bits
+             sal_uInt8 nAlpha = (*pPix >> 24);
+             sal_uInt8 nR = (*pPix >> 16) & 0xff;
+             sal_uInt8 nG = (*pPix >> 8) & 0xff;
+             sal_uInt8 nB = *pPix & 0xff;
+-#endif
+             if( nAlpha != 0 && nAlpha != 255 )
+             {
+                 // Cairo uses pre-multiplied alpha - we do not => re-multiply
+@@ -698,10 +692,10 @@ void CanvasCairoExtractBitmapData( const Bitmap & aBitmap, unsigned char*& data,
+             for( nX = 0; nX < nWidth; nX++ )
+             {
+ #ifdef OSL_BIGENDIAN
+-                data[ nOff + 3 ] = 0xff;
++                data[ nOff + 3 ] = *pReadScan++;
+                 data[ nOff + 2 ] = *pReadScan++;
+                 data[ nOff + 1 ] = *pReadScan++;
+-                data[ nOff + 0 ] = *pReadScan++;
++                data[ nOff + 0 ] = 0xff;
+ #else
+                 data[ nOff + 0 ] = *pReadScan++;
+                 data[ nOff + 1 ] = *pReadScan++;
+@@ -718,10 +712,10 @@ void CanvasCairoExtractBitmapData( const Bitmap & aBitmap, unsigned char*& data,
+             for( nX = 0; nX < nWidth; nX++ )
+             {
+ #ifdef OSL_BIGENDIAN
+-                data[ nOff + 3 ] = 0xff;
+-                data[ nOff + 2 ] = *pReadScan++;
++                data[ nOff + 0 ] = 0xff;
+                 data[ nOff + 1 ] = *pReadScan++;
+-                data[ nOff + 0 ] = *pReadScan++;
++                data[ nOff + 2 ] = *pReadScan++;
++                data[ nOff + 3 ] = *pReadScan++;
+ #else
+                 data[ nOff + 0 ] = *pReadScan++;
+                 data[ nOff + 1 ] = *pReadScan++;
+@@ -774,6 +768,49 @@ void CanvasCairoExtractBitmapData( const Bitmap & aBitmap, unsigned char*& data,
+ #endif
+             }
+             break;
++        case ScanlineFormat::N32BitTcArgb:
++            assert(bHasAlpha);
++            pReadScan = pBitmapReadAcc->GetScanline( nY );
++
++            // this data is already premultiplied
++            for( nX = 0; nX < nWidth; nX++ )
++            {
++#ifdef OSL_BIGENDIAN
++                data[ nOff++ ] = pReadScan[ 0 ];
++                data[ nOff++ ] = pReadScan[ 1 ];
++                data[ nOff++ ] = pReadScan[ 2 ];
++                data[ nOff++ ] = pReadScan[ 3 ];
++#else
++                data[ nOff++ ] = pReadScan[ 3 ];
++                data[ nOff++ ] = pReadScan[ 2 ];
++                data[ nOff++ ] = pReadScan[ 1 ];
++                data[ nOff++ ] = pReadScan[ 0 ];
++#endif
++                pReadScan += 4;
++            }
++            break;
++
++        case ScanlineFormat::N32BitTcXrgb:
++            assert(!bHasAlpha);
++            pReadScan = pBitmapReadAcc->GetScanline( nY );
++
++            for( nX = 0; nX < nWidth; nX++ )
++            {
++#ifdef OSL_BIGENDIAN
++                data[ nOff++ ] = 0xff;
++                data[ nOff++ ] = pReadScan[ 1 ];
++                data[ nOff++ ] = pReadScan[ 2 ];
++                data[ nOff++ ] = pReadScan[ 3 ];
++#else
++                data[ nOff++ ] = pReadScan[ 3 ];
++                data[ nOff++ ] = pReadScan[ 2 ];
++                data[ nOff++ ] = pReadScan[ 1 ];
++                data[ nOff++ ] = 0xff;
++#endif
++                pReadScan += 4;
++            }
++            break;
++
+         case ScanlineFormat::N32BitTcRgba:
+             assert(bHasAlpha);
+             pReadScan = pBitmapReadAcc->GetScanline( nY );
+@@ -782,10 +819,11 @@ void CanvasCairoExtractBitmapData( const Bitmap & aBitmap, unsigned char*& data,
+             for( nX = 0; nX < nWidth; nX++ )
+             {
+ #ifdef OSL_BIGENDIAN
+-                data[ nOff++ ] = *pReadScan++;
+-                data[ nOff++ ] = *pReadScan++;
+-                data[ nOff++ ] = *pReadScan++;
+-                data[ nOff++ ] = *pReadScan++;
++                data[ nOff++ ] = pReadScan[ 3 ];
++                data[ nOff++ ] = pReadScan[ 0 ];
++                data[ nOff++ ] = pReadScan[ 1 ];
++                data[ nOff++ ] = pReadScan[ 2 ];
++                pReadScan += 4;
+ #else
+                 data[ nOff++ ] = pReadScan[ 3 ];
+                 data[ nOff++ ] = pReadScan[ 2 ];
+diff --git a/vcl/source/filter/png/PngImageReader.cxx b/vcl/source/filter/png/PngImageReader.cxx
+index ef769143b..a30d9f0ce 100644
+--- a/vcl/source/filter/png/PngImageReader.cxx
++++ b/vcl/source/filter/png/PngImageReader.cxx
+@@ -122,8 +122,8 @@ int handle_unknown_chunk(png_structp png, png_unknown_chunkp chunk)
+         if (chunk->size < sizeof(acTLChunk))
+             return -1;
+         aAPNGInfo->maACTLChunk = *reinterpret_cast<acTLChunk*>(chunk->data);
+-        aAPNGInfo->maACTLChunk.num_frames = OSL_SWAPDWORD(aAPNGInfo->maACTLChunk.num_frames);
+-        aAPNGInfo->maACTLChunk.num_plays = OSL_SWAPDWORD(aAPNGInfo->maACTLChunk.num_plays);
++        aAPNGInfo->maACTLChunk.num_frames = OSL_NETDWORD(aAPNGInfo->maACTLChunk.num_frames);
++        aAPNGInfo->maACTLChunk.num_plays = OSL_NETDWORD(aAPNGInfo->maACTLChunk.num_plays);
+         aAPNGInfo->mbIsApng = true;
+     }
+     else
+@@ -159,12 +159,12 @@ int handle_unknown_chunk(png_structp png, png_unknown_chunkp chunk)
+             std::memcpy(&aChunk->delay_den, chunk->data + 22, 2);
+             std::memcpy(&aChunk->dispose_op, chunk->data + 24, 1);
+             std::memcpy(&aChunk->blend_op, chunk->data + 25, 1);
+-            aChunk->width = OSL_SWAPDWORD(aChunk->width);
+-            aChunk->height = OSL_SWAPDWORD(aChunk->height);
+-            aChunk->x_offset = OSL_SWAPDWORD(aChunk->x_offset);
+-            aChunk->y_offset = OSL_SWAPDWORD(aChunk->y_offset);
+-            aChunk->delay_num = OSL_SWAPWORD(aChunk->delay_num);
+-            aChunk->delay_den = OSL_SWAPWORD(aChunk->delay_den);
++            aChunk->width = OSL_NETDWORD(aChunk->width);
++            aChunk->height = OSL_NETDWORD(aChunk->height);
++            aChunk->x_offset = OSL_NETDWORD(aChunk->x_offset);
++            aChunk->y_offset = OSL_NETDWORD(aChunk->y_offset);
++            aChunk->delay_num = OSL_NETWORD(aChunk->delay_num);
++            aChunk->delay_den = OSL_NETWORD(aChunk->delay_den);
+             pBaseChunk = std::move(aChunk);
+         }
+         else if (sName == "fdAT")
+@@ -176,7 +176,7 @@ int handle_unknown_chunk(png_structp png, png_unknown_chunkp chunk)
+             std::unique_ptr<fdATChunk> aChunk = std::make_unique<fdATChunk>();
+             aChunk->frame_data.resize(nDataSize);
+             // Replace sequence number with the IDAT signature
+-            sal_uInt32 nIDATSwapped = OSL_SWAPDWORD(PNG_IDAT_SIGNATURE);
++            sal_uInt32 nIDATSwapped = OSL_NETDWORD(PNG_IDAT_SIGNATURE);
+             std::memcpy(aChunk->frame_data.data(), &nIDATSwapped, 4);
+             // Skip sequence number when copying
+             std::memcpy(aChunk->frame_data.data() + 4, chunk->data + 4, nDataSize - 4);
+@@ -190,7 +190,7 @@ int handle_unknown_chunk(png_structp png, png_unknown_chunkp chunk)
+ 
+         sal_uInt32 nSequenceNumber = 0;
+         std::memcpy(&nSequenceNumber, chunk->data, 4);
+-        nSequenceNumber = OSL_SWAPDWORD(nSequenceNumber);
++        nSequenceNumber = OSL_NETDWORD(nSequenceNumber);
+ 
+         pBaseChunk->sequence_number = nSequenceNumber;
+         if (pBaseChunk->sequence_number < aAPNGInfo->maFrameData.size())
+diff --git a/vcl/source/filter/png/PngImageWriter.cxx b/vcl/source/filter/png/PngImageWriter.cxx
+index d2909da53..b5021e0f7 100644
+--- a/vcl/source/filter/png/PngImageWriter.cxx
++++ b/vcl/source/filter/png/PngImageWriter.cxx
+@@ -214,6 +214,7 @@ static bool pngWrite(SvStream& rStream, const Graphic& rGraphic, int nCompressio
+                 bitDepth = 8;
+                 break;
+             }
++            case ScanlineFormat::N32BitTcArgb:
+             case ScanlineFormat::N32BitTcBgra:
+             {
+                 assert(aBitmap.HasAlpha());
+@@ -222,6 +223,7 @@ static bool pngWrite(SvStream& rStream, const Graphic& rGraphic, int nCompressio
+                 bCombineChannels = true;
+                 break;
+             }
++            case ScanlineFormat::N32BitTcXrgb:
+             case ScanlineFormat::N32BitTcBgrx:
+             {
+                 assert(!aBitmap.HasAlpha());
+diff --git a/vcl/unx/gtk3/gtkframe.cxx b/vcl/unx/gtk3/gtkframe.cxx
+index ad2c54e5c..bdf82bfd8 100644
+--- a/vcl/unx/gtk3/gtkframe.cxx
++++ b/vcl/unx/gtk3/gtkframe.cxx
+@@ -3947,7 +3947,12 @@ void GtkSalFrame::signalRealize(GtkWidget*, gpointer frame)
+ 
+     static auto window_move_to_rect = reinterpret_cast<void (*) (GdkWindow*, const GdkRectangle*, GdkGravity,
+                                                                  GdkGravity, GdkAnchorHints, gint, gint)>(
++#ifdef _AIX
++                                                                    // dlsym() fails for a null handle on AIX, where RTLD_DEFAULT has another value
++                                                                    dlsym(RTLD_DEFAULT, "gdk_window_move_to_rect"));
++#else
+                                                                     dlsym(nullptr, "gdk_window_move_to_rect"));
++#endif
+     if (!window_move_to_rect)
+         return;
+ 
+diff --git a/vcl/unx/gtk3/gtkinst.cxx b/vcl/unx/gtk3/gtkinst.cxx
+index a78f92e43..2034dfbae 100644
+--- a/vcl/unx/gtk3/gtkinst.cxx
++++ b/vcl/unx/gtk3/gtkinst.cxx
+@@ -3376,7 +3376,12 @@ public:
+         const char* pId = gtk_buildable_get_name(GTK_BUILDABLE(m_pWidget));
+         if (pId)
+         {
++#ifdef _AIX
++            // dlsym() fails for a null handle on AIX, where RTLD_DEFAULT has another value
++            static auto func = reinterpret_cast<void(*)(AtkObject*, const char*)>(dlsym(RTLD_DEFAULT, "atk_object_set_accessible_id"));
++#else
+             static auto func = reinterpret_cast<void(*)(AtkObject*, const char*)>(dlsym(nullptr, "atk_object_set_accessible_id"));
++#endif
+             if (func)
+             {
+                 AtkObject* pAtkObject = gtk_widget_get_accessible(m_pWidget);

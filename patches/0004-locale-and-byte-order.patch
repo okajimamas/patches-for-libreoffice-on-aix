@@ -1,0 +1,211 @@
+diff --git a/connectivity/source/drivers/dbase/DTable.cxx b/connectivity/source/drivers/dbase/DTable.cxx
+index 7dbc4b6e5..3ca736586 100644
+--- a/connectivity/source/drivers/dbase/DTable.cxx
++++ b/connectivity/source/drivers/dbase/DTable.cxx
+@@ -51,6 +51,7 @@
+ #include <connectivity/sdbcx/VColumn.hxx>
+ #include <strings.hrc>
+ #include <rtl/strbuf.hxx>
++#include <osl/endian.h>
+ #include <sal/log.hxx>
+ #include <tools/date.hxx>
+ #include <i18nutil/calendar.hxx>
+@@ -84,6 +85,26 @@ using namespace ::com::sun::star::i18n;
+ 
+ namespace
+ {
++// The binary fields of a record are little-endian.
++template <typename T> void lcl_readLE(T& rValue, const char* pData, std::size_t nLen)
++{
++#ifdef OSL_BIGENDIAN
++    std::reverse_copy(pData, pData + nLen, reinterpret_cast<char*>(&rValue + 1) - nLen);
++#else
++    memcpy(&rValue, pData, nLen);
++#endif
++}
++
++template <typename T> void lcl_writeLE(char* pData, const T& rValue, std::size_t nLen)
++{
++#ifdef OSL_BIGENDIAN
++    const char* pEnd = reinterpret_cast<const char*>(&rValue + 1);
++    std::reverse_copy(pEnd - nLen, pEnd, pData);
++#else
++    memcpy(pData, &rValue, nLen);
++#endif
++}
++
+ std::size_t lcl_getFileSize(SvStream& _rStream)
+ {
+     std::size_t nFileSize = 0;
+@@ -853,8 +874,8 @@ bool ODbaseTable::fetchRow(OValueRefRow& _rRow, const OSQLColumns & _rCols, bool
+                 SAL_WARN("connectivity.drivers", "short TIMESTAMP");
+                 return false;
+             }
+-            memcpy(&nDate, pData, 4);
+-            memcpy(&nTime, pData + 4, 4);
++            lcl_readLE(nDate, pData, 4);
++            lcl_readLE(nTime, pData + 4, 4);
+             if ( !nDate && !nTime )
+             {
+                 (*_rRow)[i]->setNull();
+@@ -871,7 +892,7 @@ bool ODbaseTable::fetchRow(OValueRefRow& _rRow, const OSQLColumns & _rCols, bool
+             sal_Int32 nValue = 0;
+             if (o3tl::make_unsigned(nLen) > sizeof(nValue))
+                 return false;
+-            memcpy(&nValue, pData, nLen);
++            lcl_readLE(nValue, pData, nLen);
+             *(*_rRow)[i] = nValue;
+         }
+         else if ( DataType::DOUBLE == nType )
+@@ -882,7 +903,7 @@ bool ODbaseTable::fetchRow(OValueRefRow& _rRow, const OSQLColumns & _rCols, bool
+                 sal_Int64 nValue = 0;
+                 if (o3tl::make_unsigned(nLen) > sizeof(nValue))
+                     return false;
+-                memcpy(&nValue, pData, nLen);
++                lcl_readLE(nValue, pData, nLen);
+ 
+                 if ( m_aScales[i-1] )
+                     d = (nValue / pow(10.0,static_cast<int>(m_aScales[i-1])));
+@@ -893,7 +914,7 @@ bool ODbaseTable::fetchRow(OValueRefRow& _rRow, const OSQLColumns & _rCols, bool
+             {
+                 if (o3tl::make_unsigned(nLen) > sizeof(d))
+                     return false;
+-                memcpy(&d, pData, nLen);
++                lcl_readLE(d, pData, nLen);
+             }
+ 
+             *(*_rRow)[i] = d;
+@@ -1826,8 +1847,8 @@ bool ODbaseTable::UpdateBuffer(OValueRefVector& rRow, const OValueRefRow& pOrgRo
+                         sal_Int32 nJulianDate = 0, nJulianTime = 0;
+                         lcl_CalcJulDate(nJulianDate,nJulianTime, thisColVal.getDateTime());
+                         // Exactly 8 bytes to copy:
+-                        memcpy(pData,&nJulianDate,4);
+-                        memcpy(pData+4,&nJulianTime,4);
++                        lcl_writeLE(pData, nJulianDate, 4);
++                        lcl_writeLE(pData + 4, nJulianTime, 4);
+                     }
+                     break;
+                 case DataType::DATE:
+@@ -1854,7 +1875,7 @@ bool ODbaseTable::UpdateBuffer(OValueRefVector& rRow, const OValueRefRow& pOrgRo
+                         sal_Int32 nValue = thisColVal.getInt32();
+                         if (o3tl::make_unsigned(nLen) > sizeof(nValue))
+                             return false;
+-                        memcpy(pData,&nValue,nLen);
++                        lcl_writeLE(pData, nValue, nLen);
+                     }
+                     break;
+                 case DataType::DOUBLE:
+@@ -1871,13 +1892,13 @@ bool ODbaseTable::UpdateBuffer(OValueRefVector& rRow, const OValueRefRow& pOrgRo
+                                 nValue = static_cast<sal_Int64>(d);
+                             if (o3tl::make_unsigned(nLen) > sizeof(nValue))
+                                 return false;
+-                            memcpy(pData,&nValue,nLen);
++                            lcl_writeLE(pData, nValue, nLen);
+                         } // if (getBOOL(xCol->getPropertyValue(OMetaConnection::getPropMap().getNameByIndex(PROPERTY_ID_ISCURRENCY)))) // Currency is treated separately
+                         else
+                         {
+                             if (o3tl::make_unsigned(nLen) > sizeof(d))
+                                 return false;
+-                            memcpy(pData,&d,nLen);
++                            lcl_writeLE(pData, d, nLen);
+                         }
+                     }
+                     break;
+diff --git a/sal/osl/unx/nlsupport.cxx b/sal/osl/unx/nlsupport.cxx
+index 9964d6e14..020b2ff5a 100644
+--- a/sal/osl/unx/nlsupport.cxx
++++ b/sal/osl/unx/nlsupport.cxx
+@@ -31,7 +31,8 @@
+ 
+ // these share a lot, so use one define
+ #if defined(LINUX) || defined(__EMSCRIPTEN__) || defined(__sun) || \
+-    defined(FREEBSD) || defined(OPENBSD) || defined(DRAGONFLY) || defined(NETBSD)
++    defined(FREEBSD) || defined(OPENBSD) || defined(DRAGONFLY) || defined(NETBSD) || \
++    defined(AIX)
+ #define LO_COMMON_NLS_ARCHS 1
+ #else
+ #define LO_COMMON_NLS_ARCHS 0
+@@ -551,6 +552,33 @@ static const Pair nl_language_list[] = {
+     { "UTF-8",         RTL_TEXTENCODING_UTF8           }  /* ISO-10646/UTF-8 */
+ };
+ 
++#elif defined(AIX)
++
++const Pair nl_language_list[] = {
++    { "big5",           RTL_TEXTENCODING_BIG5           }, /* Traditional Chinese */
++    { "GB18030",        RTL_TEXTENCODING_GB_18030       },
++    { "GBK",            RTL_TEXTENCODING_GBK            },
++    { "IBM-1252",       RTL_TEXTENCODING_MS_1252        },
++    { "IBM-850",        RTL_TEXTENCODING_IBM_850        },
++    { "IBM-932",        RTL_TEXTENCODING_MS_932         }, /* Japanese */
++    { "IBM-943",        RTL_TEXTENCODING_MS_932         }, /* Japanese */
++    { "IBM-eucCN",      RTL_TEXTENCODING_EUC_CN         },
++    { "IBM-eucJP",      RTL_TEXTENCODING_EUC_JP         },
++    { "IBM-eucKR",      RTL_TEXTENCODING_EUC_KR         },
++    { "IBM-eucTW",      RTL_TEXTENCODING_EUC_TW         },
++    { "ISO8859-1",      RTL_TEXTENCODING_ISO_8859_1     },
++    { "ISO8859-15",     RTL_TEXTENCODING_ISO_8859_15    },
++    { "ISO8859-2",      RTL_TEXTENCODING_ISO_8859_2     },
++    { "ISO8859-4",      RTL_TEXTENCODING_ISO_8859_4     },
++    { "ISO8859-5",      RTL_TEXTENCODING_ISO_8859_5     },
++    { "ISO8859-6",      RTL_TEXTENCODING_ISO_8859_6     },
++    { "ISO8859-7",      RTL_TEXTENCODING_ISO_8859_7     },
++    { "ISO8859-8",      RTL_TEXTENCODING_ISO_8859_8     },
++    { "ISO8859-9",      RTL_TEXTENCODING_ISO_8859_9     },
++    { "TIS-620",        RTL_TEXTENCODING_TIS_620        },
++    { "UTF-8",          RTL_TEXTENCODING_UTF8           }
++};
++
+ #else
+ #error Unhandled individual LO_COMMON_NLS_ARCHS
+ #endif // individual common NLS archs
+@@ -575,10 +603,21 @@ rtl_TextEncoding osl_getTextEncodingFromLocale( rtl_Locale * pLocale )
+     /* convert rtl_Locale to locale string */
+     compose_locale( pLocale, locale_buf, 64 );
+ 
++#if defined(AIX)
++    /* The C locale of AIX claims ISO8859-1. File names are bytes, and those that other programs
++       write are UTF-8, so take that, as on macOS. */
++    if (locale_buf[0] == '\0')
++        return RTL_TEXTENCODING_UTF8;
++#endif
++
+     locale_t ctype_locale = newlocale(
+         LC_CTYPE_MASK, locale_buf, static_cast<locale_t>(0));
+     if (ctype_locale == static_cast<locale_t>(0))
+     {
++#if defined(AIX)
++        /* Few locales are installed by default, and then the process runs in the C locale. */
++        return RTL_TEXTENCODING_UTF8;
++#endif
+         return RTL_TEXTENCODING_DONTKNOW;
+     }
+ 
+diff --git a/sc/source/filter/oox/pivotcachebuffer.cxx b/sc/source/filter/oox/pivotcachebuffer.cxx
+index 169a7a7cb..2523ceb94 100644
+--- a/sc/source/filter/oox/pivotcachebuffer.cxx
++++ b/sc/source/filter/oox/pivotcachebuffer.cxx
+@@ -30,6 +30,7 @@
+ #include <comphelper/sequence.hxx>
+ #include <o3tl/safeint.hxx>
+ #include <osl/diagnose.h>
++#include <tools/solar.h>
+ #include <sal/log.hxx>
+ #include <oox/helper/attributelist.hxx>
+ #include <oox/helper/binaryinputstream.hxx>
+@@ -505,13 +506,13 @@ void PivotCacheField::importPCDField( SequenceInputStream& rStrm )
+         sal_Int32 nCce = ::std::max< sal_Int32 >( rStrm.readInt32(), 0 );
+         std::vector< sal_Int8 >& rBuf = maFieldModel.maRawFormula;
+         rBuf.resize( 4 + nCce );
+-        memcpy( rBuf.data(), &nCce, 4 );
++        UInt32ToSVBT32( nCce, reinterpret_cast< sal_uInt8* >( rBuf.data() ) );
+         if( nCce > 0 )
+             rStrm.readMemory( rBuf.data() + 4, nCce );
+         // cb(4) + rgcb(cb)
+         sal_Int32 nCb = ::std::max<sal_Int32>(rStrm.readInt32(), 0);
+         rBuf.resize( 4 + nCce + 4 + nCb );
+-        memcpy( rBuf.data() + 4 + nCce, &nCb, 4 );
++        UInt32ToSVBT32( nCb, reinterpret_cast< sal_uInt8* >( rBuf.data() ) + 4 + nCce );
+         if( nCb > 0 )
+             rStrm.readMemory( rBuf.data() + 4 + nCce + 4, nCb );
+     }

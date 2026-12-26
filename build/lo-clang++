@@ -1,0 +1,19 @@
+#!/bin/sh
+# Adds the link options only when something is really linked.
+# -blibpath comes before the arguments: ld uses the last one, and gbuild passes its own.
+L=${LIBCXX_DIR:-/build/libcxx-22}
+C=${LLVM_DIR:-/opt/llvm-22}/bin/clang++
+link=no
+for a in "$@"; do
+    case $a in
+    -c|-E|-S|-M|-MM|-fsyntax-only|*c++-header) link=no; break ;;
+    -*) ;;
+    *) link=yes ;; # an input file; without one (-v, --version) nothing is linked
+    esac
+done
+if [ $link = yes ]; then
+    exec "$C" -m64 -D__LIBC_NO_CPP_MATH_OVERLOADS__ -nostdinc++ -isystem $L/include/c++/v1 \
+        -Wl,-blibpath:$L/lib:/usr/lib:/lib "$@" \
+        -L$L/lib -Wl,-bbigtoc -lc++ -lc++abi -lunwind -lpthread
+fi
+exec "$C" -m64 -D__LIBC_NO_CPP_MATH_OVERLOADS__ -nostdinc++ -isystem $L/include/c++/v1 "$@"

@@ -1,0 +1,51 @@
+#!/usr/bin/ksh
+# localc [FILE...]: starts LibreOffice for AIX (GTK3), with its own libraries, fonts and icons.
+# Without a file it opens an empty Calc sheet. The profile goes to the user's ~/.config.
+ROOT=${LO_ROOT:-/build/lo}
+LO=${LO_AIX_PROGRAM:-$ROOT/obj/instdir/program}
+RT=${LO_AIX_RUNTIME:-$ROOT/gtk3rt}
+
+# The caller may have the values of another GTK program, such as Firefox.
+unset LD_LIBRARY_PATH LDR_PRELOAD64 FONTCONFIG_PATH GTK_PATH GTK_THEME GTK_MODULES GIO_EXTRA_MODULES GIO_MODULE_DIR SAL_USE_VCLPLUGIN
+# The libraries name the directory of their build as the place of the others. Name this copy first,
+# or it would load files of another version from there.
+export LIBPATH=$RT/lib:$LO
+export FONTCONFIG_FILE=$RT/etc/fonts.conf
+export XDG_DATA_DIRS=$RT/share
+export XDG_CONFIG_DIRS=$RT/etc
+export GSETTINGS_SCHEMA_DIR=$RT/share/glib-2.0/schemas
+export GSETTINGS_BACKEND=memory
+export GTK_EXE_PREFIX=$RT GTK_DATA_PREFIX=$RT
+export GDK_PIXBUF_MODULE_FILE=$RT/etc/loaders.cache
+export XLOCALEDIR=$RT/share/X11/locale
+export NO_AT_BRIDGE=1
+
+# Mozc is a GTK3 input module. Use it unless the caller has chosen another input method.
+MOZC=${LO_AIX_MOZC:-/opt/mozc/gtk-3.0}
+if [ -r "$MOZC/im-mozc.so" ] && [ -r "$MOZC/immodules.cache" ]; then
+    : ${GTK_IM_MODULE:=mozc}
+    if [ "$GTK_IM_MODULE" = mozc ]; then
+        export GTK_IM_MODULE GTK_IM_MODULE_FILE=$MOZC/immodules.cache
+    fi
+fi
+
+# LibreOffice takes its language from LC_ALL, LC_MESSAGES or LANG, not from LANGUAGE.
+case "$LANGUAGE" in
+ja|ja[_:.]*)
+    case "${LC_ALL:-${LC_MESSAGES:-$LANG}}" in
+    [jJ][aA]_*) ;;
+    *) unset LC_ALL LC_MESSAGES LC_CTYPE; export LANG=ja_JP.UTF-8 ;;
+    esac ;;
+en|en[_:.]*)
+    # The AIX locale en_US is ISO8859-1, so always name the UTF-8 one.
+    unset LC_ALL LC_MESSAGES LC_CTYPE; export LANG=en_US.UTF-8 ;;
+"")
+    # The AIX names JA_JP (UTF-8) and Ja_JP (IBM-943) mean nothing to the translations of the dialogs.
+    case "${LC_ALL:-${LC_MESSAGES:-$LANG}}" in
+    [jJ][aA]_*) export LANGUAGE=ja ;;
+    esac ;;
+esac
+
+[ $# -eq 0 ] && set -- --calc
+# A development build would keep the profile in its own directory.
+exec "$LO/soffice" "-env:UserInstallation=file://${XDG_CONFIG_HOME:-$HOME/.config}/libreoffice-aix/4" "$@"
