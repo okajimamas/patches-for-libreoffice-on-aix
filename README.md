@@ -23,7 +23,7 @@ This repository has only the differences that are needed to run it on AIX. These
 | UNO bridge `gcc3_aix_powerpc64` | The LibreOffice bridges for 64-bit POWER Linux and x86-64, with code from OpenOffice.org |
 | AIX support in configure and sal | The AIX support in earlier releases of LibreOffice, such as 7.0, which showed what was needed. A few definitions are the same |
 | Layout of C++ exceptions in the bridge and in the test | The declarations in LibreOffice, which describe the libc++abi of the LLVM project and the Itanium C++ ABI |
-| Changes to NSS and NSPR (in patch 0005) | NSS and NSPR, by Mozilla and their contributors. LibreOffice 7.0 had a patch for AIX, `nss.aix.patch`, with some of the same changes |
+| Changes to NSS and NSPR (in patch 0005) | NSS and NSPR, by Mozilla and their contributors, and the headers of [KaRaMeL](https://github.com/FStarLang/karamel) in NSS, by INRIA and Microsoft Corporation. LibreOffice 7.0 had a patch for AIX, `nss.aix.patch`, with some of the same changes |
 | Changes to Poppler (in patch 0002) | [Poppler](https://poppler.freedesktop.org/), by the Poppler developers, based on Xpdf by Derek Noonburg |
 
 **Mistakes in the port are ours, not theirs.** Please report problems on AIX in this repository, not to LibreOffice or the other projects.
@@ -145,9 +145,11 @@ With the old one, `PIXMAN_DISABLE=fast` avoids the error, but scaling is two to 
 ## License
 
 - The new files for LibreOffice, the scripts, the tests and the documentation are under the Mozilla Public License 2.0. See [LICENSE](LICENSE). Copyright (c) 2026 okajimamas, for the parts that are new here.
-- The UNO bridge is based on the existing bridges of LibreOffice. Its files keep their notices, which include the Apache License 2.0 ([text](LICENSES/Apache-2.0)).
+- The UNO bridge, `solenv/gbuild/platform/aix.mk` (in 0001) and `tests/aix-eh-test/libb.cxx` are based in part on existing files of LibreOffice. They carry the notices of those files, which include the Apache License 2.0 ([text](LICENSES/Apache-2.0)). The NOTICE file that these notices refer to is [here](LICENSES/NOTICE-LibreOffice), as it is in LibreOffice.
 - A change to an existing file is under the license of that file. For most files of LibreOffice this is the MPL 2.0. `solenv/bin/concat-deps.c` is under the GPL 3 ([text](LICENSES/GPL-3)).
-- `external/nss/aix.patch.1` (in 0005) changes NSS and NSPR, which are under the MPL 2.0.
+- `external/nss/aix.patch.1` (in 0005) changes NSS and NSPR. Most of the changed files are under the MPL 2.0. These are not:
+  - The four KaRaMeL headers, `builtin.h` and `lowstar_endianness.h` in `nss/lib/freebl/libcrux/karamel` and `nss/lib/freebl/verified/karamel`: "Copyright (c) INRIA and Microsoft Corporation. All rights reserved. Licensed under the Apache 2.0 and MIT Licenses." Texts: [Apache 2.0](LICENSES/Apache-2.0), [MIT](LICENSES/MIT) (the file of the KaRaMeL project).
+  - `nspr/configure`, which Autoconf generated. It has the notice of the Free Software Foundation, which gives unlimited permission to copy, distribute and modify it.
 - `external/poppler/aix.patch.1` (in 0002) changes Poppler, which is under the GPL 2 ([text](LICENSES/GPL-2)) or GPL 3.
 
 The copyright of the original code stays with its authors.

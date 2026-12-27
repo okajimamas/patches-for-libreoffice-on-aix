@@ -41,10 +41,10 @@ index 594e618a9..9254f9a77 100644
  		forms/util/frm),$(1))
  endef
 diff --git a/solenv/gbuild/platform/aix.mk b/solenv/gbuild/platform/aix.mk
-index 5f2bdc995..a1b8213ee 100644
+index fe692d2d8..01d2f3780 100644
 --- a/solenv/gbuild/platform/aix.mk
 +++ b/solenv/gbuild/platform/aix.mk
-@@ -26,6 +26,14 @@ gb_LinkTarget_LDFLAGS := \
+@@ -36,6 +36,14 @@ gb_LinkTarget_LDFLAGS := \
  	-Wl,-bbigtoc \
  	-Wl,-bnoipath \
  

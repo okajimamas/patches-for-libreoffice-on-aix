@@ -595,10 +595,10 @@ index 81363028b..0aa4cad8a 100644
  endef
  
 diff --git a/solenv/gbuild/platform/aix.mk b/solenv/gbuild/platform/aix.mk
-index 4efcb2c8f..5f2bdc995 100644
+index 3b612c03c..fe692d2d8 100644
 --- a/solenv/gbuild/platform/aix.mk
 +++ b/solenv/gbuild/platform/aix.mk
-@@ -25,7 +25,11 @@ gb_LINKERSTRIPDEBUGFLAGS :=
+@@ -35,7 +35,11 @@ gb_LINKERSTRIPDEBUGFLAGS :=
  gb_LinkTarget_LDFLAGS := \
  	-Wl,-bbigtoc \
  	-Wl,-bnoipath \
@@ -611,7 +611,7 @@ index 4efcb2c8f..5f2bdc995 100644
  
  gb_Library_TARGETTYPEFLAGS := -shared
  
-@@ -40,6 +44,7 @@ $(call gb_Helper_abbreviate_dirs,\
+@@ -50,6 +54,7 @@ $(call gb_Helper_abbreviate_dirs,\
  	$(if $(call gb_LinkTarget__NeedsCxxLinker),$(or $(T_CXX),$(gb_CXX)) $(gb_CXX_LINKFLAGS),$(or $(T_CC),$(gb_CC))) \
  		$(if $(filter Library CppunitTest,$(TARGETTYPE)),$(gb_Library_TARGETTYPEFLAGS)) \
  		$(T_LDFLAGS) \
