@@ -58,7 +58,7 @@ The automated tests and their failures are under [Test results](#test-results).
 ## Test results
 
 - UNO bridge: `BridgeTest` passes. Unit tests of sal, cppu, cppuhelper and salhelper: 1,671 of 1,673 pass. The other two are differences in AIX: `dlopen` returns a new handle for a library that is already open, and `expm1(-0.0)` returns `0.0`.
-- Calc (sc): 174 test programs pass and 3 do not. Two are column widths that depend on the fonts. `sc_pdf_export` crashes, because PDFium is left out. This run was made before the change to `vcl/unx/gtk3/gtkinst.cxx` in patch 0005 and before patch 0006. After patch 0006, 20 of 21 selected test programs passed, and `sc_pdf_export` was again the one that did not.
+- Calc (sc): 174 test programs pass and 3 do not. Two are column widths that depend on the fonts. `sc_pdf_export` crashes, because PDFium is left out. This run was made on 28 December with all six patches.
 - The build of 27 December, with all patches: `BridgeTest` and five test programs of Calc with 310 test cases pass.
 - Pictures (15 test programs of vcl, after patch 0006): 3 test cases fail, 9 before the patch. The three expect values that do not fit this platform. We did not change the tests.
 - Digital signatures: `xmlsecurity_signing` 36, `xmlsecurity_signing2` 3, `xmlsecurity_pdfsigning` 22 and `package2_test` 22 test cases pass.
@@ -81,7 +81,7 @@ Parts of 0004 and 0006 fix the byte order of big-endian machines in general, not
 
 ## Building
 
-This is a guide for people who know AIX and have built large software before. On 27 December 2026 we followed these steps in an empty directory. The GTK3 version built without errors in about 50 minutes, with 48 parallel jobs on a machine with 48 POWER11 cores. The headless version was built on 25 December, with patches 0001 and 0002.
+This is a guide for people who know AIX and have built large software before. On 27 December 2026 we followed these steps in an empty directory. The GTK3 version built without errors in about 50 minutes, with 48 parallel jobs on a machine with 48 POWER11 cores. The headless version, with all six patches, built without errors on 28 December in about 34 minutes on the same machine. It converted xlsx to CSV, and xlsx, odt and odp to PDF.
 
 GTK3 and libc++ for AIX are needed first. This repository does not explain how to build them, and our test used the copies we already had.
 
@@ -120,7 +120,7 @@ Then build:
     JOBS=32 REPO/build/configure-gtk3.sh
     gmake build
 
-The build downloads the bundled libraries from LibreOffice to `$LO_ROOT/dl`. For a version without a user interface, which can convert files, make the directory `$LO_ROOT/obj-headless`, and use it with `build/configure-headless.sh` in the same way.
+The build downloads the bundled libraries from LibreOffice to `$LO_ROOT/dl`. For a version without a user interface, which can convert files, make the directory `$LO_ROOT/obj-headless`, and use it with `build/configure-headless.sh` in the same way. This version comes without text fonts, and without them the text in a PDF is mostly boxes. Copy fonts, for example Liberation Sans, to `$LO_ROOT/obj-headless/instdir/share/fonts/truetype`.
 
 ### Running
 
